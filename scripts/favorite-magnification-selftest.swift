@@ -201,7 +201,7 @@ struct FavoriteMagnificationSelfTest {
                     for index in 0..<count where !separators.contains(index) {
                         let right = (CGFloat(index) + 0.5) * step + wave.offsets[index]
                             + FavoriteMagnificationLayout.iconSize * wave.scales[index] / 2
-                        precondition(right <= width - (step - 28) + reserved,
+                        precondition(right <= width - (step - FavoriteMagnificationLayout.iconSize) / 2 + reserved,
                             "One fixed reservation must cover every pointer position")
                     }
                 }
@@ -237,16 +237,17 @@ struct FavoriteMagnificationSelfTest {
         precondition(FavoriteMagnificationLayout.idleSideClearance(for: 1) == 31)
         // Reproduce the installed layout: 13 apps, three folders and Trash
         // exceed the former saved 516-point lane. Following lanes must move.
+        let sepComp = FavoriteMagnificationLayout.separatorCompression
         let laneBefore = TaskbarFavoriteLaneLayout.contentWidth(appCount: 13, folderCount: 3)
         let laneAfter = TaskbarFavoriteLaneLayout.contentWidth(appCount: 14, folderCount: 3)
-        precondition(laneBefore == 18 * step - 28 && laneAfter == 19 * step - 28)
+        precondition(laneBefore == 19 * step - 2 * sepComp && laneAfter == 20 * step - 2 * sepComp)
         precondition(laneAfter - laneBefore == FavoriteMagnificationLayout.itemStep,
             "A new favorite must move recent apps and tasks by one complete slot")
         precondition(TaskbarFavoriteLaneLayout.contentWidth(appCount: 12, folderCount: 3)
             == laneBefore - FavoriteMagnificationLayout.itemStep)
         precondition(TaskbarFavoriteLaneLayout.contentWidth(appCount: 0, folderCount: 0,
             showsTrash: false) == 0)
-        precondition(TaskbarFavoriteLaneLayout.contentWidth(appCount: 0, folderCount: 1) == 2 * step)
+        precondition(TaskbarFavoriteLaneLayout.contentWidth(appCount: 0, folderCount: 1) == 3 * step - sepComp)
         precondition(TaskbarFavoriteLaneLayout.contentWidth(appCount: 1, folderCount: 0,
             showsTrash: false) == step)
         let safety = FavoriteMagnificationLayout.sideClearance(for: 1)
@@ -265,10 +266,10 @@ struct FavoriteMagnificationSelfTest {
         precondition(FavoriteShelfReorderTarget.index(source: 2, count: 8,
             translation: step / 2, itemStep: step) == 3)
         precondition(FavoriteShelfReorderTarget.index(source: 2, count: 8,
-            translation: 14, itemStep: step, previewIndex: 3) == 3,
+            translation: step * 0.46, itemStep: step, previewIndex: 3) == 3,
             "A small pointer wobble must not retract the preview")
         precondition(FavoriteShelfReorderTarget.index(source: 2, count: 8,
-            translation: 12, itemStep: step, previewIndex: 3) == nil)
+            translation: step * 0.40, itemStep: step, previewIndex: 3) == nil)
         precondition(FavoriteShelfReorderTarget.index(source: 2, count: 8,
             translation: 4 * step, itemStep: step) == 6)
         precondition(FavoriteShelfReorderTarget.index(source: 6, count: 8,
@@ -297,7 +298,7 @@ struct FavoriteMagnificationSelfTest {
         precondition(quieter.scales.max()! <= 1.35 && quieter.scales.max()! > 1,
             "Reduced motion keeps hover feedback with a smaller peak")
         precondition(abs(FavoriteMagnificationLayout.maximumScale - 2.0) < 0.001)
-        precondition(abs(FavoriteMagnificationLayout.gapGrowthPerScale - 1.25) < 0.001)
+        precondition(abs(FavoriteMagnificationLayout.gapGrowthPerScale - 0.5) < 0.001)
         for sizeScale: CGFloat in [0.8, 1, 1.4, 2] {
             for index in 0..<11 where index != 8 {
                 let center = ((CGFloat(index) + 0.5) * step - (index > 8 ? 28 : 0)) * sizeScale
@@ -330,9 +331,9 @@ struct FavoriteMagnificationSelfTest {
             }
         }
         precondition(separatedIdle.offsets[3] == 0)
-        precondition(separatedIdle.offsets[4] == -14)
-        precondition(separatedIdle.offsets[5] == -28)
-        let folderCenter = 5.5 * step - 28
+        precondition(separatedIdle.offsets[4] == -sepComp / 2)
+        precondition(separatedIdle.offsets[5] == -sepComp)
+        let folderCenter = 5.5 * step - sepComp
         let trackedFolder = FavoriteMagnificationLayout.clampedPointerX(
             trackingX: folderCenter + FavoriteMagnificationLayout.sideClearance(for: 1),
             count: 9, sizeScale: 1, separatorCount: 1
@@ -348,7 +349,10 @@ struct FavoriteMagnificationSelfTest {
             let centerSpacing = step + separated.offsets[index] - separated.offsets[index - 1]
             let previousWidth = index - 1 == 4 ? 1 : 26 * separated.scales[index - 1]
             let currentWidth = index == 4 ? 1 : 26 * separated.scales[index]
-            precondition(centerSpacing + 0.001 >= (previousWidth + currentWidth) / 2 + FavoriteShelfSeparator.magnifiedIconGap)
+            let minGap: CGFloat = (index == 4 || index - 1 == 4)
+                ? FavoriteShelfSeparator.magnifiedIconGap
+                : (step - 26)
+            precondition(centerSpacing + 0.001 >= (previousWidth + currentWidth) / 2 + minGap)
         }
         for pointer in stride(from: CGFloat(2 * step), through: 8 * step, by: 0.25) {
             let left = FavoriteMagnificationLayout(

@@ -68,6 +68,7 @@ final class TaskbarPanelController {
     private var recentApplications: [FavoriteApp] = []
     private var recentQuitRequests: [String: Set<pid_t>] = [:]
     private let recentAppPopoverState = RecentAppPopoverState()
+    private let favoriteFolderPopoverState = FavoriteFolderPopoverState()
     private var runningApplicationIDs: Set<String> = []
     private var recentWindowFocusDates: [String: Date] = [:]
     private var hostingView: NSHostingView<TaskbarView>?
@@ -187,10 +188,10 @@ final class TaskbarPanelController {
         let avoidanceTimer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.synchronizeFullscreenVisibility()
                 let now = Date()
-                guard (self.settings.layoutMode != .minimal || now >= self.minimalHoverMotionUntil),
-                      now.timeIntervalSince(self.lastWindowAvoidanceCheckCompletedAt) >= 0.45 else { return }
+                if self.settings.layoutMode == .minimal && now < self.minimalHoverMotionUntil { return }
+                self.synchronizeFullscreenVisibility()
+                guard now.timeIntervalSince(self.lastWindowAvoidanceCheckCompletedAt) >= 0.45 else { return }
                 self.checkWindowAvoidance()
                 self.lastWindowAvoidanceCheckCompletedAt = Date()
             }
@@ -340,6 +341,7 @@ final class TaskbarPanelController {
             windows: windows,
             trashWindow: showsControls && settings.layoutMode.isTaskbar ? preferredTrashWindow : nil,
             recentAppPopoverState: recentAppPopoverState,
+            favoriteFolderPopoverState: favoriteFolderPopoverState,
             runningApplicationIDs: settings.layoutMode.isTaskbar ? runningApplicationIDs : [],
             favoriteBadges: favoriteBadges,
             windowProgress: windowProgress,
@@ -382,6 +384,15 @@ final class TaskbarPanelController {
                 guard let self else { return }
                 let deadline = Date().addingTimeInterval(duration + 0.025)
                 self.minimalHoverMotionUntil = max(self.minimalHoverMotionUntil, deadline)
+            },
+            onResizeTaskbarHeight: { [weak self] newHeight in
+                guard let self else { return }
+                let rounded = (newHeight * 2).rounded() / 2
+                let clamped = min(max(rounded, SettingsStore.taskbarHeightRange.lowerBound),
+                                  SettingsStore.taskbarHeightRange.upperBound)
+                guard abs(self.settings.taskbarHeight - clamped) >= 0.4 else { return }
+                self.settings.taskbarHeight = clamped
+                self.refreshLayoutSettings()
             }
         )
     }
@@ -453,14 +464,15 @@ final class TaskbarPanelController {
         minimalPanelResize = nil
         guard canAnimateWidth, let previousCanvasWidth,
               abs(previousCanvasWidth - compactWidth) >= 0.5,
-              abs(panel.frame.width - compactWidth) >= 0.5,
-              compactWidth - panel.frame.width <= max(0, transparentSideSpace - 2 * MinimalTaskbarSizing.edgeInset) else {
+              compactWidth < panel.frame.width - 0.5 else {
+            // Growing (any delta) expands the transparent panel host immediately so the
+            // screen-anchored 120Hz glass animation always has full room without clipping.
             setPanelFrameIfNeeded(frame)
             return
         }
 
-        // Use the existing transparent side margins for ordinary growth and keep
-        // the old host during shrink. Move its edges only after the visible layout settles.
+        // Shrinking keeps the wider host while the glass pill animates inward,
+        // then trims the invisible transparent margins once settled.
         let resize = DispatchWorkItem { [weak self, weak panel] in
             guard let self, let panel, self.panel === panel,
                   self.minimalCanvasWidth == compactWidth else { return }
@@ -593,9 +605,8 @@ final class TaskbarPanelController {
                     mode: settings.taskbarItemWidthMode, fontSize: settings.taskbarItemFontSize, scale: scale)
             }, fontSize: settings.taskbarItemFontSize, scale: scale)
         let hasApps = idleCount + widths.count > 0
-        let hasFolders = !settings.favoriteFolders.isEmpty
-        let separatorCount = 1 + (hasApps && hasFolders ? 1 : 0)
-            + (hasApps || hasFolders || downloadsWidth > 0 ? 1 : 0)
+        // Separators: before folder+applications section (if any apps) + before Trash.
+        let separatorCount = (hasApps ? 1 : 0) + 1
         let separatorWidth = CGFloat(separatorCount) * MinimalTaskbarSizing.separatorExtraSpacing * scale
         return insets + itemsWidth + downloadsWidth + separatorWidth
             + (CGFloat(max(0, count - 1)) * MinimalTaskbarSizing.itemSpacing
@@ -810,7 +821,7 @@ final class TaskbarPanelController {
         synchronizeLayoutSwitchShortcut()
         // Avoid a full AX scan competing with the brief window animation.
         if windowService.isAnimatingWindowAvoidance { return }
-        if recentAppPopoverState.isPresented { return }
+        if recentAppPopoverState.isPresented || favoriteFolderPopoverState.isPresented { return }
         if isHiddenInDock { setOptionShortcutsVisible(false) }
         // Focus notifications can arrive during a drag even while the timer is paused.
         // Do not enumerate windows or resize the panel until the gesture has settled.
@@ -977,14 +988,25 @@ final class TaskbarPanelController {
             return
         }
         let isCompanion = settings.layoutMode == .dockCompanion
-        let windowCount = min(
-            isCompanion ? fusionShortcutWindows(for: otherWindows).count : taskbarWindows.count,
-            isCompanion ? 5 : OptionWindowHotKeyMonitor.windowShortcutLabels.count
-        )
-        let favoriteCount = min(
-            isCompanion ? fusionShortcutWindows(for: finderWindows).count : settings.displayedFavoriteApps.count,
-            isCompanion ? 8 : OptionWindowHotKeyMonitor.favoriteShortcutLabels.count
-        )
+        let isMinimal = settings.layoutMode == .minimal
+        let windowCount: Int
+        let favoriteCount: Int
+        if isMinimal {
+            windowCount = 0
+            favoriteCount = min(
+                settings.minimalShortcutTargets(windows: taskbarWindows).count,
+                OptionWindowHotKeyMonitor.favoriteShortcutLabels.count
+            )
+        } else {
+            windowCount = min(
+                isCompanion ? fusionShortcutWindows(for: otherWindows).count : taskbarWindows.count,
+                isCompanion ? 5 : OptionWindowHotKeyMonitor.windowShortcutLabels.count
+            )
+            favoriteCount = min(
+                isCompanion ? fusionShortcutWindows(for: finderWindows).count : settings.displayedFavoriteApps.count,
+                isCompanion ? 8 : OptionWindowHotKeyMonitor.favoriteShortcutLabels.count
+            )
+        }
         guard windowCount != registeredWindowCount
                 || favoriteCount != registeredFavoriteCount
                 || settings.layoutMode != registeredShortcutMode else { return }
@@ -1026,6 +1048,31 @@ final class TaskbarPanelController {
             let ordered = fusionShortcutWindows(for: finderWindows)
             guard ordered.indices.contains(index - 1) else { return }
             performTrialAction { select(ordered[index - 1]) }
+            return
+        }
+        if settings.layoutMode == .minimal {
+            let targets = settings.minimalShortcutTargets(windows: taskbarWindows)
+            guard targets.indices.contains(index - 1) else { return }
+            switch targets[index - 1] {
+            case .window(let window):
+                performTrialAction { select(window) }
+            case .folder(let folder):
+                performTrialAction { NSWorkspace.shared.open(folder.url) }
+            case .favorite(let favorite):
+                let focusedWindow = taskbarWindows.first { window in
+                    windowService.isCurrentlyFocused(window) && (
+                        favorite.bundleIdentifier.map { $0 == window.bundleIdentifier } ?? false ||
+                        favorite.bundleIdentifier == nil && window.applicationName == favorite.applicationName
+                    )
+                }
+                performTrialAction {
+                    if let focusedWindow {
+                        select(focusedWindow)
+                    } else {
+                        openFavorite(favorite)
+                    }
+                }
+            }
             return
         }
         let shelfApps = settings.displayedFavoriteApps
@@ -1234,7 +1281,7 @@ final class TaskbarPanelController {
         // Leave the main thread free of periodic AX work while the icon is moving.
         if settings.layoutMode == .minimal, now < minimalHoverMotionUntil { return }
         pollDockFavorites()
-        if recentAppPopoverState.isPresented { return }
+        if recentAppPopoverState.isPresented || favoriteFolderPopoverState.isPresented { return }
         if let pauseUntil = settingsRefreshPauseUntil, pauseUntil > now { return }
         if let pauseUntil = reorderRefreshPauseUntil, pauseUntil > now { return }
         if settings.layoutMode.isTaskbar,
@@ -1260,6 +1307,7 @@ final class TaskbarPanelController {
         isSuppressedForFullscreen = shouldSuppress
         if shouldSuppress {
             recentAppPopoverState.isPresented = false
+            favoriteFolderPopoverState.dismiss()
             setOptionShortcutsVisible(false)
         }
         synchronizePanelVisibility()

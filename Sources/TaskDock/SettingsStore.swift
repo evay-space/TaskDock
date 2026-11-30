@@ -2,6 +2,20 @@ import AppKit
 import SwiftUI
 import TaskDockPreferences
 
+enum MinimalShortcutTarget {
+    case favorite(FavoriteApp)
+    case window(WindowModel)
+    case folder(FavoriteFolder)
+
+    var itemKey: String {
+        switch self {
+        case .favorite(let app): return "app:\(app.id)"
+        case .window(let window): return "win:\(window.id)"
+        case .folder(let folder): return "folder:\(folder.id)"
+        }
+    }
+}
+
 enum TaskItemHighlightStyle: String, CaseIterable, Identifiable {
     case systemAccent
     case white
@@ -19,8 +33,8 @@ enum TaskDockLayoutMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .minimal: return "极简模式"
-        case .taskbar: return "任务栏"
+        case .minimal: return "Dock模式"
+        case .taskbar: return "Win10模式"
         case .dockCompanion: return "Dock 融合"
         }
     }
@@ -343,8 +357,13 @@ final class SettingsStore: ObservableObject {
     }
 
     func orderedMinimalAppKeys(with runningKeys: [String]) -> [String] {
-        MinimalAppOrder.visible(saved: minimalAppOrder,
+        var ordered = MinimalAppOrder.visible(saved: minimalAppOrder,
             candidates: displayedFavoriteApps.map(\.id) + runningKeys)
+        if let idx = ordered.firstIndex(of: "com.apple.finder"), idx != 0 {
+            ordered.remove(at: idx)
+            ordered.insert("com.apple.finder", at: 0)
+        }
+        return ordered
     }
 
     func reconcileMinimalAppOrder(with runningKeys: [String]) {
@@ -393,10 +412,29 @@ final class SettingsStore: ObservableObject {
         if dockTransientApps != apps { dockTransientApps = apps }
     }
 
+    private static let systemFinderApp = FavoriteApp(
+        id: "com.apple.finder",
+        bundleIdentifier: "com.apple.finder",
+        applicationName: "访达",
+        bundlePath: "/System/Library/CoreServices/Finder.app"
+    )
+
     var displayedFavoriteApps: [FavoriteApp] {
-        guard dockFavoritesSyncEnabled else { return favoriteApps }
-        let pinned = Set(favoriteApps.map(\.id))
-        return favoriteApps + dockTransientApps.filter { !pinned.contains($0.id) }
+        let base: [FavoriteApp]
+        if dockFavoritesSyncEnabled {
+            let pinned = Set(favoriteApps.map(\.id))
+            base = favoriteApps + dockTransientApps.filter { !pinned.contains($0.id) }
+        } else {
+            base = favoriteApps
+        }
+        if let idx = base.firstIndex(where: { $0.bundleIdentifier == "com.apple.finder" }) {
+            if idx == 0 { return base }
+            var reordered = base
+            let finder = reordered.remove(at: idx)
+            reordered.insert(finder, at: 0)
+            return reordered
+        }
+        return [Self.systemFinderApp] + base
     }
 
     private func favoritesDidChange() {
@@ -668,6 +706,47 @@ final class SettingsStore: ObservableObject {
     func setShowsFinderTabsAsWindows(_ value: Bool, in mode: TaskDockLayoutMode) {
         guard finderTabsByMode[mode] != value else { return }
         finderTabsByMode[mode] = value
+    }
+
+    func minimalShortcutTargets(windows: [WindowModel], autoCollapsed: Set<String> = []) -> [MinimalShortcutTarget] {
+        let ordered = orderedWindows(windows)
+        let grouped = Dictionary(grouping: ordered, by: \.appKey)
+        var seen = Set<String>()
+        let groups: [(id: String, windows: [WindowModel])] = ordered.compactMap { window in
+            guard seen.insert(window.appKey).inserted,
+                  let groupedWindows = grouped[window.appKey] else { return nil }
+            return (window.appKey, groupedWindows)
+        }
+        let groupsByID = Dictionary(uniqueKeysWithValues: groups)
+        let favoritesByID = Dictionary(uniqueKeysWithValues: displayedFavoriteApps.map { ($0.id, $0) })
+        let keys = orderedMinimalAppKeys(with: groups.map(\.id))
+        var targets: [MinimalShortcutTarget] = []
+        for key in keys {
+            if let groupWindows = groupsByID[key], groupWindows.count > 1 {
+                let collapsed = singleIconAppIDs.contains(key)
+                    || taskbarCollapseSameAppWindows
+                    || autoCollapsed.contains(key)
+                if collapsed {
+                    targets.append(.window(groupWindows.first(where: \.isFocused) ?? groupWindows[0]))
+                } else {
+                    for window in groupWindows {
+                        targets.append(.window(window))
+                    }
+                }
+            } else if let window = groupsByID[key]?.first {
+                if let favorite = favoritesByID[key] {
+                    targets.append(.favorite(favorite))
+                } else {
+                    targets.append(.window(window))
+                }
+            } else if let favorite = favoritesByID[key] {
+                targets.append(.favorite(favorite))
+            }
+        }
+        for folder in favoriteFolders {
+            targets.append(.folder(folder))
+        }
+        return targets
     }
 
     private func save() {

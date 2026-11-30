@@ -6,6 +6,93 @@ enum DeveloperDebugSettings {
     static let largeBubbleGlassStrengthKey = "largeBubbleGlassStrengthV1"
     static let smallBubbleFontSizeKey = "smallBubbleFontSizeV1"
     static let smallBubbleIconGapKey = "smallBubbleIconGapV1"
+    static let virtualIconEnabledKey = "virtualIconEnabledV1"
+    static let virtualIconExitWidthKey = "virtualIconExitWidthV1"
+    static let virtualIconExitFalloffKey = "virtualIconExitFalloffV1"
+    static let virtualIconEnterWidthKey = "virtualIconEnterWidthV1"
+    static let virtualIconEnterFalloffKey = "virtualIconEnterFalloffV1"
+}
+
+struct VirtualIconDebugSettingsView: View {
+    @AppStorage(DeveloperDebugSettings.virtualIconEnabledKey) private var enabled = true
+    @AppStorage(DeveloperDebugSettings.virtualIconExitWidthKey) private var exitWidth = 40.0
+    @AppStorage(DeveloperDebugSettings.virtualIconExitFalloffKey) private var exitFalloff = 2.0
+    @AppStorage(DeveloperDebugSettings.virtualIconEnterWidthKey) private var enterWidth = 0.0
+    @AppStorage(DeveloperDebugSettings.virtualIconEnterFalloffKey) private var enterFalloff = 2.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("分别控制「图标 → 任务项」和「任务项 → 图标」两个方向的虚拟过渡宽度和衰减倍率（宽度为 0 pt 表示该方向不触发）。修改后即时生效并自动保存。")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle("启用边缘虚拟过渡", isOn: $enabled)
+            Divider()
+            Text("图标 → 任务项（从图标滑入任务项）").font(.subheadline.bold())
+            HStack(spacing: 8) {
+                Text("过渡宽度").frame(width: 72, alignment: .leading)
+                Slider(value: $exitWidth, in: 0...120, step: 1)
+                    .accessibilityLabel("图标到任务项过渡宽度")
+                Text("\(Int(exitWidth.rounded())) pt")
+                    .monospacedDigit().frame(width: 44, alignment: .trailing)
+            }
+            .disabled(!enabled)
+            HStack(spacing: 8) {
+                Text("衰减倍率").frame(width: 72, alignment: .leading)
+                Slider(value: $exitFalloff, in: 0.5...4.0, step: 0.1)
+                    .accessibilityLabel("图标到任务项衰减倍率")
+                Text(String(format: "%.1f×", exitFalloff))
+                    .monospacedDigit().frame(width: 44, alignment: .trailing)
+            }
+            .disabled(!enabled || exitWidth < 0.5)
+            Divider()
+            Text("任务项 → 图标（从任务项滑向图标）").font(.subheadline.bold())
+            HStack(spacing: 8) {
+                Text("过渡宽度").frame(width: 72, alignment: .leading)
+                Slider(value: $enterWidth, in: 0...120, step: 1)
+                    .accessibilityLabel("任务项到图标过渡宽度")
+                Text("\(Int(enterWidth.rounded())) pt")
+                    .monospacedDigit().frame(width: 44, alignment: .trailing)
+            }
+            .disabled(!enabled)
+            HStack(spacing: 8) {
+                Text("衰减倍率").frame(width: 72, alignment: .leading)
+                Slider(value: $enterFalloff, in: 0.5...4.0, step: 0.1)
+                    .accessibilityLabel("任务项到图标衰减倍率")
+                Text(String(format: "%.1f×", enterFalloff))
+                    .monospacedDigit().frame(width: 44, alignment: .trailing)
+            }
+            .disabled(!enabled || enterWidth < 0.5)
+            Button("恢复虚拟过渡默认值") {
+                enabled = true
+                exitWidth = 40.0
+                exitFalloff = 2.0
+                enterWidth = 0.0
+                enterFalloff = 2.0
+            }
+        }
+    }
+}
+
+struct IconSpacingDebugSettingsView: View {
+    @AppStorage(FavoriteMagnificationLayout.iconGapKey) private var iconGap = Double(FavoriteMagnificationLayout.defaultIconGap)
+    var onLayoutChanged: () -> Void = {}
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("调整任务栏静止状态下相邻图标之间的净间距（默认 1.0 pt，对齐 macOS 原生 Dock），同时作用于 Win10 模式与 Dock 模式，修改后即时生效并自动保存。")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text("图标间距").frame(width: 72, alignment: .leading)
+                Slider(value: $iconGap, in: 0...16, step: 0.5)
+                    .accessibilityLabel("图标间距")
+                Text(String(format: "%.1f pt", iconGap))
+                    .monospacedDigit().frame(width: 48, alignment: .trailing)
+            }
+            .onChange(of: iconGap) { _ in onLayoutChanged() }
+            Button("恢复默认间距") {
+                iconGap = Double(FavoriteMagnificationLayout.defaultIconGap)
+            }
+        }
+    }
 }
 
 enum TaskbarItemHazeSettings {

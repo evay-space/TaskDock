@@ -6,15 +6,40 @@ struct FavoriteShelfMenuAction {
     let isEnabled: Bool
     let perform: (() -> Void)?
     let symbol: String?
+    let children: [FavoriteShelfMenuAction]?
+    let optionTitle: String?
+    let optionPerform: (() -> Void)?
+    let isSectionHeader: Bool
 
-    init(title: String?, isEnabled: Bool = true, symbol: String? = nil, perform: (() -> Void)?) {
+    init(
+        title: String?,
+        isEnabled: Bool = true,
+        symbol: String? = nil,
+        children: [FavoriteShelfMenuAction]? = nil,
+        optionTitle: String? = nil,
+        optionPerform: (() -> Void)? = nil,
+        isSectionHeader: Bool = false,
+        perform: (() -> Void)?
+    ) {
         self.title = title
         self.isEnabled = isEnabled
         self.perform = perform
         self.symbol = symbol
+        self.children = children
+        self.optionTitle = optionTitle
+        self.optionPerform = optionPerform
+        self.isSectionHeader = isSectionHeader
     }
 
     static let separator = FavoriteShelfMenuAction(title: nil, perform: nil)
+
+    static func submenu(title: String, children: [FavoriteShelfMenuAction]) -> FavoriteShelfMenuAction {
+        FavoriteShelfMenuAction(title: title, children: children, perform: nil)
+    }
+
+    static func sectionHeader(_ title: String) -> FavoriteShelfMenuAction {
+        FavoriteShelfMenuAction(title: title, isEnabled: false, isSectionHeader: true, perform: nil)
+    }
 }
 
 /// Owns the mouse capture so dragging continues above and outside the panel.
@@ -23,7 +48,12 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
     let shelfWidth: CGFloat
     let shelfHeight: CGFloat
     let previewSize: CGFloat
-    let onLocationChange: (CGPoint?) -> Void
+    var virtualExitWidth: CGFloat = 0
+    var virtualExitFalloff: CGFloat = 2.0
+    var virtualEnterWidth: CGFloat = 0
+    var virtualEnterFalloff: CGFloat = 2.0
+    var isExternallyPaused: Bool = false
+    let onLocationChange: (CGPoint?, CGFloat) -> Void
     let itemAt: (CGPoint) -> String?
     let iconCenterForItem: (String) -> CGPoint?
     let iconTopForItem: (String) -> CGPoint?
@@ -52,6 +82,16 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         view.shelfWidth = shelfWidth
         view.shelfHeight = shelfHeight
         view.previewSize = previewSize
+        view.virtualExitWidth = virtualExitWidth
+        view.virtualExitFalloff = virtualExitFalloff
+        view.virtualEnterWidth = virtualEnterWidth
+        view.virtualEnterFalloff = virtualEnterFalloff
+        if view.isExternallyPaused != isExternallyPaused {
+            view.isExternallyPaused = isExternallyPaused
+            if !isExternallyPaused {
+                view.resetExternalPauseState()
+            }
+        }
         view.onLocationChange = onLocationChange
         view.itemAt = itemAt
         view.iconCenterForItem = iconCenterForItem
@@ -78,7 +118,12 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         var shelfWidth: CGFloat = .greatestFiniteMagnitude
         var shelfHeight: CGFloat = 0
         var previewSize: CGFloat = 40
-        var onLocationChange: ((CGPoint?) -> Void)?
+        var virtualExitWidth: CGFloat = 0
+        var virtualExitFalloff: CGFloat = 2.0
+        var virtualEnterWidth: CGFloat = 0
+        var virtualEnterFalloff: CGFloat = 2.0
+        var isExternallyPaused: Bool = false
+        var onLocationChange: ((CGPoint?, CGFloat) -> Void)?
         var itemAt: ((CGPoint) -> String?)?
         var iconCenterForItem: ((String) -> CGPoint?)?
         var iconTopForItem: ((String) -> CGPoint?)?
@@ -107,7 +152,10 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         private var preview: NSPanel?
         private var escapeMonitor: Any?
         private var pendingLocation: CGPoint?
+        private var pendingVirtualFalloff: CGFloat = 2.0
+        private var enteredVirtualFromRealIcon = false
         private var updateScheduled = false
+        private var lastLocationSentAt: CFTimeInterval = 0
         private var pendingDrag: (id: String, translation: CGSize, outside: Bool, x: CGFloat)?
         private var dragUpdateScheduled = false
         private var dragUpdateGeneration = 0
@@ -280,7 +328,9 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         }
 
         private func showContextMenu(for id: String, event: NSEvent?) {
-            guard let actions = onContextMenu?(id), !actions.isEmpty else { return }
+            let rawActions = onContextMenu?(id) ?? []
+            let actions = DockNativeMenuListView.normalizedActions(rawActions)
+            guard !actions.isEmpty else { return }
             guard let window else { return }
             closeContextMenu()
             let pointInWindow = event?.locationInWindow
@@ -290,10 +340,16 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
             let screenPoint = window.convertPoint(toScreen: CGPoint(
                 x: iconCenterX, y: pointInWindow.y
             ))
-            let menuWidth = DockStyleContextMenu.width(for: actions)
-            let menuHeight = DockStyleContextMenu.height(for: actions) + 24
-            let menuSize = NSSize(width: menuWidth, height: menuHeight)
             let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
+            let contentView = AnyView(DockNativeMenuListView(actions: actions) { [weak self] action in
+                self?.closeContextMenu()
+                action()
+            })
+            let probe = NSHostingController(rootView: contentView)
+            let fit = probe.sizeThatFits(in: CGSize(width: visibleFrame.width - 16, height: visibleFrame.height - 24))
+            let menuWidth = max(168, min(fit.width, visibleFrame.width - 16))
+            let menuHeight = fit.height + 10
+            let menuSize = NSSize(width: menuWidth, height: menuHeight)
             let originX = min(max(screenPoint.x - 30, visibleFrame.minX + 8),
                               visibleFrame.maxX - menuSize.width - 8)
             let iconTopY = iconTopForItem?(id).map {
@@ -302,44 +358,28 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
             let originY = min(iconTopY + 14,
                               visibleFrame.maxY - menuSize.height - 8)
             let arrowX = min(max(screenPoint.x - originX, 20), menuSize.width - 20)
+            let pad = FloatingBubbleFramedContentView.shadowOutset
+            let logicalFrame = NSRect(origin: CGPoint(x: originX, y: originY), size: menuSize)
             let panel = DockContextMenuPanel(
-                contentRect: NSRect(origin: CGPoint(x: originX, y: originY), size: menuSize),
+                contentRect: logicalFrame.insetBy(dx: -pad, dy: -pad),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
             panel.isOpaque = false
             panel.backgroundColor = .clear
-            panel.hasShadow = true
+            panel.appearance = NSApp.effectiveAppearance
+            panel.hasShadow = false
             panel.level = .popUpMenu
             panel.acceptsMouseMovedEvents = true
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            let hoverState = DockMenuHoverState()
-            panel.onPointerEvent = { point in
-                guard point.x >= 5, point.x <= menuWidth - 5 else {
-                    hoverState.setIndex(nil)
-                    return
-                }
-                var distanceFromTop = menuHeight - point.y - 10
-                for (index, action) in actions.enumerated() {
-                    let rowHeight: CGFloat = action.title == nil ? 11 : 29
-                    if distanceFromTop >= 0, distanceFromTop < rowHeight {
-                        hoverState.setIndex(action.title == nil || !action.isEnabled ? nil : index)
-                        return
-                    }
-                    distanceFromTop -= rowHeight
-                }
-                hoverState.setIndex(nil)
-            }
-            let hosting = NSHostingView(rootView: DockStyleContextBubble(
-                actions: actions, arrowX: arrowX, menuWidth: menuWidth,
-                hoverState: hoverState
-            ) { [weak self] action in
-                self?.closeContextMenu()
-                action()
-            })
-            hosting.frame = NSRect(origin: .zero, size: menuSize)
-            panel.contentView = hosting
+            panel.contentView = FloatingBubbleFramedContentView(
+                rootView: AnyView(FloatingBubbleSurface(arrowX: arrowX) { contentView }),
+                bubbleSize: menuSize,
+                arrowX: arrowX,
+                showsArrow: true,
+                appearance: panel.effectiveAppearance
+            )
             contextPanel = panel
             onContextMenuVisibilityChange?(id)
             panel.makeKeyAndOrderFront(nil)
@@ -351,13 +391,23 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
                     self.closeContextMenu()
                     return nil
                 }
-                if event.type != .keyDown, event.window != self.contextPanel {
-                    // A second right-click switches menus without leaving the shelf.
-                    // Keep its magnification reservation until the new menu takes over.
-                    let switchesFavorite = event.type == .rightMouseDown && event.window === self.window
-                        && self.itemAt?(self.convert(event.locationInWindow, from: nil)) != nil
-                    self.closeContextMenu(preservingFavoriteHover: switchesFavorite)
-                    return event
+                if event.type != .keyDown {
+                    let loc = NSEvent.mouseLocation
+                    let insidePanel = self.contextPanel.map {
+                        FloatingBubbleFramedContentView.bubbleScreenFrame(for: $0).contains(loc)
+                    } ?? false
+                    let insideSubmenu = NSApp.windows.contains {
+                        $0 is DockSubmenuPanel && $0.isVisible
+                            && FloatingBubbleFramedContentView.bubbleScreenFrame(for: $0).contains(loc)
+                    }
+                    if !insidePanel && !insideSubmenu {
+                        // A second right-click switches menus without leaving the shelf.
+                        // Keep its magnification reservation until the new menu takes over.
+                        let switchesFavorite = event.type == .rightMouseDown && event.window === self.window
+                            && self.itemAt?(self.convert(event.locationInWindow, from: nil)) != nil
+                        self.closeContextMenu(preservingFavoriteHover: switchesFavorite)
+                        return event
+                    }
                 }
                 return event
             }
@@ -366,8 +416,16 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
             ) { [weak self] _ in
                 guard let self else { return }
                 let location = NSEvent.mouseLocation
-                if self.window?.frame.contains(location) == true
-                    || self.contextPanel?.frame.contains(location) == true { return }
+                let overSubmenu = NSApp.windows.contains {
+                    $0 is DockSubmenuPanel && $0.isVisible
+                        && FloatingBubbleFramedContentView.bubbleScreenFrame(for: $0).contains(location)
+                }
+                let overContext = self.contextPanel.map {
+                    FloatingBubbleFramedContentView.bubbleScreenFrame(for: $0).contains(location)
+                } ?? false
+                if overSubmenu
+                    || self.window?.frame.contains(location) == true
+                    || overContext { return }
                 self.closeContextMenu()
             }
         }
@@ -382,9 +440,10 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
             contextPanel = nil
             if wasOpen {
                 if !preservingFavoriteHover {
+                    enteredVirtualFromRealIcon = false
                     pendingLocation = nil
                     onContextMenuVisibilityChange?(nil)
-                    onLocationChange?(nil)
+                    onLocationChange?(nil, virtualExitFalloff)
                 }
             }
         }
@@ -466,37 +525,88 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
             resetCapture()
             if wasDragging { onDragEnd?(true) }
             endExternalDrag()
-            onLocationChange?(nil)
+            enteredVirtualFromRealIcon = false
+            onLocationChange?(nil, virtualExitFalloff)
             if window == nil, let escapeMonitor {
                 NSEvent.removeMonitor(escapeMonitor)
                 self.escapeMonitor = nil
             }
         }
 
+        func resetExternalPauseState() {
+            enteredVirtualFromRealIcon = false
+            pendingLocation = nil
+        }
+
         override func mouseEntered(with event: NSEvent) { updateLocation(event) }
         override func mouseMoved(with event: NSEvent) { updateLocation(event) }
         override func mouseExited(with event: NSEvent) {
-            guard contextPanel == nil else { return }
+            guard contextPanel == nil, !isExternallyPaused else { return }
+            enteredVirtualFromRealIcon = false
             pendingLocation = nil
-            onLocationChange?(nil)
+            onLocationChange?(nil, virtualExitFalloff)
         }
 
         private func updateLocation(_ event: NSEvent) {
-            guard !dragging, contextPanel == nil else { return }
+            guard !dragging, contextPanel == nil, !isExternallyPaused else { return }
             let location = convert(event.locationInWindow, from: nil)
-            // Animation headroom is not a hover target. Continue only over the shelf
-            // or an actual magnified icon extending past its original slots.
-            let isOverShelf = bounds.contains(location)
+            // Animation headroom is not a hover target. Continue over the shelf,
+            // a magnified icon extending past its original slots, or the configured
+            // virtual edge transition zone.
+            let isOverRealIcon = bounds.contains(location)
                 && (shelfRect.contains(location) || itemAt?(location) != nil)
-            pendingLocation = isOverShelf ? location : nil
+            if isOverRealIcon {
+                enteredVirtualFromRealIcon = true
+                pendingLocation = location
+                pendingVirtualFalloff = virtualExitFalloff
+            } else if bounds.contains(location), location.y >= 0, location.y <= shelfHeight {
+                let dist: CGFloat
+                if location.x > shelfRect.maxX {
+                    dist = location.x - shelfRect.maxX
+                } else if location.x < shelfRect.minX {
+                    dist = shelfRect.minX - location.x
+                } else {
+                    dist = .greatestFiniteMagnitude
+                }
+                if enteredVirtualFromRealIcon {
+                    // 图标 → 任务项
+                    if virtualExitWidth >= 0.5 && dist <= virtualExitWidth {
+                        pendingLocation = location
+                        pendingVirtualFalloff = virtualExitFalloff
+                    } else {
+                        enteredVirtualFromRealIcon = false
+                        pendingLocation = nil
+                    }
+                } else {
+                    // 任务项 → 图标
+                    if virtualEnterWidth >= 0.5 && dist <= virtualEnterWidth {
+                        pendingLocation = location
+                        pendingVirtualFalloff = virtualEnterFalloff
+                    } else {
+                        pendingLocation = nil
+                    }
+                }
+            } else {
+                enteredVirtualFromRealIcon = false
+                pendingLocation = nil
+            }
+            let interval = FavoriteMagnificationTiming.pointerThrottleInterval(
+                screenMaxFPS: window?.screen?.maximumFramesPerSecond)
+            let now = CACurrentMediaTime()
+            if !updateScheduled, now - lastLocationSentAt >= interval {
+                lastLocationSentAt = now
+                onLocationChange?(pendingLocation, pendingVirtualFalloff)
+                return
+            }
             guard !updateScheduled else { return }
             updateScheduled = true
-            let fps = max(60, window?.screen?.maximumFramesPerSecond ?? 60)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1 / Double(min(fps * 2, 240))) { [weak self] in
+            let remaining = max(0.001, interval - (now - lastLocationSentAt))
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
                 guard let self else { return }
                 self.updateScheduled = false
-                if !self.dragging, self.contextPanel == nil {
-                    self.onLocationChange?(self.pendingLocation)
+                if !self.dragging, self.contextPanel == nil, !self.isExternallyPaused {
+                    self.lastLocationSentAt = CACurrentMediaTime()
+                    self.onLocationChange?(self.pendingLocation, self.pendingVirtualFalloff)
                 }
             }
         }
@@ -509,7 +619,8 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         }
 
         override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-            onLocationChange?(nil)
+            enteredVirtualFromRealIcon = false
+            onLocationChange?(nil, virtualExitFalloff)
             return draggingUpdated(sender)
         }
 
@@ -566,98 +677,6 @@ private final class DockContextMenuPanel: NSPanel {
         default: break
         }
         super.sendEvent(event)
-    }
-}
-
-private final class DockMenuHoverState: ObservableObject {
-    @Published var index: Int?
-
-    func setIndex(_ next: Int?) {
-        guard index != next else { return }
-        index = next
-    }
-}
-
-private struct DockStyleContextBubble: View {
-    let actions: [FavoriteShelfMenuAction]
-    let arrowX: CGFloat
-    let menuWidth: CGFloat
-    @ObservedObject var hoverState: DockMenuHoverState
-    let onSelect: (() -> Void) -> Void
-
-    var body: some View {
-        FloatingBubbleSurface(arrowX: arrowX) {
-            DockStyleContextMenu(actions: actions, menuWidth: menuWidth,
-                                 hoverState: hoverState, onSelect: onSelect)
-                .padding(.top, 5)
-                .padding(.bottom, 9)
-                .frame(width: menuWidth)
-        }
-        .frame(width: menuWidth, height: DockStyleContextMenu.height(for: actions) + 24)
-    }
-}
-
-private struct DockStyleContextMenu: View {
-    let actions: [FavoriteShelfMenuAction]
-    let menuWidth: CGFloat
-    @ObservedObject var hoverState: DockMenuHoverState
-    let onSelect: (() -> Void) -> Void
-
-    static func width(for actions: [FavoriteShelfMenuAction]) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: 13)
-        let titleWidth = actions.compactMap(\.title).map {
-            ($0 as NSString).size(withAttributes: [.font: font]).width
-        }.max() ?? 0
-        return min(220, max(148, ceil(titleWidth + 28)))
-    }
-
-    static func height(for actions: [FavoriteShelfMenuAction]) -> CGFloat {
-        let rows = actions.filter { $0.title != nil }.count
-        let separators = actions.count - rows
-        return min(CGFloat(rows * 29 + separators * 11 + 14), 420)
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                ForEach(actions.indices, id: \.self) { index in
-                    let action = actions[index]
-                    if let title = action.title, let perform = action.perform {
-                        Button { onSelect(perform) } label: {
-                            Text(title)
-                                .font(.system(size: 13))
-                                .foregroundStyle(
-                                    hoverState.index == index && action.isEnabled
-                                        ? Color.white
-                                        : action.isEnabled ? Color.primary : Color.secondary
-                                )
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 7)
-                                .frame(height: 29)
-                                .contentShape(Rectangle())
-                                .background {
-                                    if hoverState.index == index && action.isEnabled {
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(Color.accentColor.opacity(0.85))
-                                    }
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .dockMenuFocusAppearance()
-                        .disabled(!action.isEnabled)
-                        .onHover { inside in
-                            if inside { hoverState.setIndex(index) }
-                            else if hoverState.index == index { hoverState.setIndex(nil) }
-                        }
-                    } else if index > 0 && index < actions.count - 1 {
-                        Divider().padding(.horizontal, 12).padding(.vertical, 5)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(5)
-        }
-        .frame(width: menuWidth - 10, height: Self.height(for: actions))
     }
 }
 

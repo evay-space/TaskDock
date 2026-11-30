@@ -34,8 +34,8 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .general: return "通用"
         case .appearance: return "外观"
-        case .taskbar: return "任务栏"
-        case .minimal: return "极简模式"
+        case .taskbar: return "Win10模式"
+        case .minimal: return "Dock模式"
         case .blacklist: return "黑名单"
         case .about: return "关于"
         case .files: return "右键功能"
@@ -69,6 +69,7 @@ struct SettingsView: View {
     @AppStorage(LayoutSwitchShortcutSettings.characterKey) private var layoutSwitchCharacter = "h"
     @StateObject private var launchAtLogin = LaunchAtLoginSettings()
     @AppStorage(RecentAppHoverBehavior.settingsKey) private var recentAppHoverBehavior = RecentAppHoverBehavior.nameBubble.rawValue
+    @AppStorage(FavoriteFolderClickBehavior.settingsKey) private var favoriteFolderClickBehavior = FavoriteFolderClickBehavior.popoverList.rawValue
     @ObservedObject var settings: SettingsStore
     @ObservedObject var license: LicenseService
     @ObservedObject private var updateChecker = UpdateChecker.shared
@@ -244,9 +245,9 @@ struct SettingsView: View {
                 }
             }
             settingsSection(title: "模式切换快捷键") {
-                Toggle("启用任务栏与极简模式切换", isOn: $layoutSwitchShortcutEnabled)
+                Toggle("启用 Win10模式与 Dock模式切换", isOn: $layoutSwitchShortcutEnabled)
                 HStack {
-                    Text("任务栏与极简模式")
+                    Text("Win10模式与 Dock模式")
                     Spacer()
                     GlobalShortcutRecorder(
                         keyCode: $layoutSwitchKeyCode, modifiers: $layoutSwitchModifiers,
@@ -266,6 +267,8 @@ struct SettingsView: View {
                 StandardLayoutAvoidanceSettingsView()
             }
             settingsSection(title: "浮动气泡窗口") { DeveloperDebugSettingsView() }
+            settingsSection(title: "图标间距") { IconSpacingDebugSettingsView(onLayoutChanged: onLayoutChanged) }
+            settingsSection(title: "虚拟图标过渡") { VirtualIconDebugSettingsView() }
         }
     }
 
@@ -599,8 +602,8 @@ struct SettingsView: View {
 
     private var minimalTab: some View {
         tabScrollView {
-            settingsSection(title: "极简模式", description: "任务栏居中显示，长度随图标和窗口数量自动调整。") {
-                Toggle("使用极简模式", isOn: Binding(
+            settingsSection(title: "Dock模式", description: "任务栏居中显示，长度随图标和窗口数量自动调整。") {
+                Toggle("使用 Dock模式", isOn: Binding(
                     get: { settings.layoutMode == .minimal },
                     set: { enabled in
                         settings.layoutMode = enabled ? .minimal : .taskbar
@@ -614,7 +617,7 @@ struct SettingsView: View {
                 Toggle("长按 Option 检查窗口重叠", isOn: $minimalOptionAvoidance)
             }
             modeVisualSettings(for: .minimal)
-            settingsSection(title: "拖动与收藏", description: "沿用任务栏模式的操作方式。") {
+            settingsSection(title: "拖动与收藏", description: "沿用 Win10模式的操作方式。") {
                 Text("左右拖动图标或任务项调整顺序；将收藏图标拖离任务栏可取消收藏；从 Finder 拖入程序可添加收藏。")
                     .font(.callout)
             }
@@ -628,7 +631,7 @@ struct SettingsView: View {
                 Divider()
                 TaskbarBlackBackgroundSettingsView()
             }
-            settingsSection(title: "显示模式", description: "极简模式按内容伸缩；单窗口保留图标并显示运行圆点，多窗口展开为任务项。") {
+            settingsSection(title: "显示模式", description: "Dock模式按内容伸缩；单窗口保留图标并显示运行圆点，多窗口展开为任务项。") {
                 Picker("显示模式", selection: $settings.layoutMode) {
                     ForEach(TaskDockLayoutMode.allCases) { mode in Text(mode.label).tag(mode) }
                 }
@@ -683,7 +686,7 @@ struct SettingsView: View {
                     .onChange(of: settings.taskItemHighlightStyle) { _ in onVisualChanged() }
                 }
             }
-            settingsSection(title: "位置与尺寸", description: "任务栏和极简模式共用高度、文字大小和图标放大倍率。") {
+            settingsSection(title: "位置与尺寸", description: "Win10模式和 Dock模式共用高度、文字大小和图标放大倍率。") {
                 HStack(alignment: .top, spacing: 28) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("大小")
@@ -735,6 +738,20 @@ struct SettingsView: View {
                 Text(recentAppHoverBehavior == RecentAppHoverBehavior.programList.rawValue
                     ? "光标移上去即可展开应用程序列表。"
                     : "显示「应用程序」小气泡。点击图标展开列表。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            settingsSection(title: "收藏文件夹", description: "选择左键点击任务栏收藏文件夹时的默认行为（也可对单个文件夹右键单独设置）。") {
+                Picker("左键点击", selection: $favoriteFolderClickBehavior) {
+                    Text("弹出文件列表大气泡").tag(FavoriteFolderClickBehavior.popoverList.rawValue)
+                    Text("直接在访达中打开").tag(FavoriteFolderClickBehavior.openInFinder.rawValue)
+                }
+                .onChange(of: favoriteFolderClickBehavior) { _ in
+                    FavoriteFolderClickBehavior.clearOverrides()
+                }
+                Text(favoriteFolderClickBehavior == FavoriteFolderClickBehavior.popoverList.rawValue
+                    ? "点击文件夹弹出毛玻璃文件列表，支持搜索、切换「最新 / 名称」排序、进入子文件夹与直接拖出文件。"
+                    : "左键直接在访达中打开文件夹；仍可通过右键菜单展开文件列表。")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
