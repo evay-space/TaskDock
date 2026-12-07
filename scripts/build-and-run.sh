@@ -60,8 +60,6 @@ if [[ -f "$ICON_SOURCE" ]]; then
   rm -rf "$ICON_WORK_DIR"
 fi
 taskdock_sign_browser_bridge "$APP_PATH" "$SIGNING_IDENTITY"
-source "$PROJECT_ROOT/scripts/finder-extension-resources.sh"
-taskdock_copy_finder_extension "$PROJECT_ROOT" "$APP_PATH" "$SIGNING_IDENTITY"
 codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none "$APP_PATH"
 xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null || true
 swift -e 'import AppKit; for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == "com.taskdock.app" { app.terminate() }'

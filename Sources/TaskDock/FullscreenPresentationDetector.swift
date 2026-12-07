@@ -4,8 +4,11 @@ import CoreGraphics
 
 /// Full-screen video can use a borderless window instead of AXFullScreen.
 /// Window-server bounds cover both cases without treating an ordinary zoomed
-/// window (which stops at the menu bar) as full screen.
+/// window (which stops at the menu bar) or a floating HUD overlay (such as
+/// ChatGPT Computer Use's layer-3 border window) as full screen.
 enum FullscreenPresentationDetector {
+    private static let mainMenuWindowLayer = Int(CGWindowLevelForKey(.mainMenuWindow))
+
     static func isCoveringTaskbarScreen(excludingPID: pid_t, screen: NSScreen?) -> Bool {
         guard let screen,
               let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
@@ -19,35 +22,107 @@ enum FullscreenPresentationDetector {
                 [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
               ) as? [[String: Any]] else { return false }
 
-        let windows = entries.compactMap { entry -> CGRect? in
+        struct CandidateWindow {
+            let frame: CGRect
+            let layer: Int
+        }
+
+        let candidates = entries.compactMap { entry -> CandidateWindow? in
             guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == frontmostPID,
                   let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
                   layer >= 0,
                   (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0.5,
                   let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let windowFrame = CGRect(dictionaryRepresentation: bounds) else { return nil }
-            return windowFrame
+                  let windowFrame = CGRect(dictionaryRepresentation: bounds),
+                  coversDisplay(windowFrame, displayFrame, allowingTopInset: true) else { return nil }
+            return CandidateWindow(frame: windowFrame, layer: layer)
         }
-        if windows.contains(where: { coversDisplay($0, displayFrame) }) { return true }
+        guard !candidates.isEmpty else { return false }
 
-        // Some native full-screen windows exclude the menu bar or camera housing
-        // from their reported frame. Require AX confirmation for those bounds.
-        guard let frame = windows.first(where: { coversDisplay($0, displayFrame, allowingTopInset: true) }),
-              AXIsProcessTrusted() else { return false }
-        let app = AXUIElementCreateApplication(frontmostPID)
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
-        let window = focused as! AXUIElement
-        var fullscreen: CFTypeRef?
-        var position: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &fullscreen) == .success,
-              fullscreen as? Bool == true,
-              AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
-              let position, CFGetTypeID(position) == AXValueGetTypeID() else { return false }
+        // Dedicated presentation / shielding windows above the menu bar (e.g. Keynote,
+        // PowerPoint slideshow, full-screen games) cover the entire display directly.
+        if candidates.contains(where: { $0.layer >= mainMenuWindowLayer && coversDisplay($0.frame, displayFrame) }) {
+            return true
+        }
+
+        // Ignore floating auxiliary overlays (layer 1..<mainMenuWindowLayer, such as
+        // ChatGPT Computer Use's full-screen layer-3 HUD border) unless AX confirms
+        // a real full-screen window on this display.
+        if AXIsProcessTrusted() {
+            let app = AXUIElementCreateApplication(frontmostPID)
+            var axCandidates: [AXUIElement] = []
+            for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+                var value: CFTypeRef?
+                if AXUIElementCopyAttributeValue(app, attr as CFString, &value) == .success,
+                   let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+                    let element = value as! AXUIElement
+                    if !axCandidates.contains(where: { CFEqual($0, element) }) {
+                        axCandidates.append(element)
+                    }
+                }
+            }
+            var listRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &listRef) == .success,
+               let allWindows = listRef as? [AXUIElement] {
+                for element in allWindows where !axCandidates.contains(where: { CFEqual($0, element) }) {
+                    axCandidates.append(element)
+                }
+            }
+
+            if !axCandidates.isEmpty {
+                for window in axCandidates {
+                    guard let axFrame = axWindowFrame(window) else { continue }
+                    var fullscreenRef: CFTypeRef?
+                    let isAXFullScreen = AXUIElementCopyAttributeValue(
+                        window, "AXFullScreen" as CFString, &fullscreenRef
+                    ) == .success && (fullscreenRef as? Bool == true)
+
+                    var subroleRef: CFTypeRef?
+                    let subrole = AXUIElementCopyAttributeValue(
+                        window, kAXSubroleAttribute as CFString, &subroleRef
+                    ) == .success ? (subroleRef as? String) : nil
+
+                    guard isAXFullScreen || subrole == kAXStandardWindowSubrole else { continue }
+                    if coversDisplay(axFrame, displayFrame, allowingTopInset: isAXFullScreen) {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+
+        // Fallback for non-AX full-screen apps (e.g. pure Metal/SDL games): require
+        // a normal-layer window covering the display while the menu bar is hidden.
+        let menuBarVisible = isMenuBarVisible(on: displayFrame, in: entries)
+        return !menuBarVisible && candidates.contains(where: { $0.layer == 0 && coversDisplay($0.frame, displayFrame) })
+    }
+
+    private static func axWindowFrame(_ window: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
+              let posRef, CFGetTypeID(posRef) == AXValueGetTypeID(),
+              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let sizeRef, CFGetTypeID(sizeRef) == AXValueGetTypeID() else { return nil }
         var origin = CGPoint.zero
-        return AXValueGetValue(position as! AXValue, .cgPoint, &origin)
-            && abs(origin.x - frame.minX) <= 4 && abs(origin.y - frame.minY) <= 4
+        var size = CGSize.zero
+        guard AXValueGetValue(posRef as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
+        return CGRect(origin: origin, size: size)
+    }
+
+    private static func isMenuBarVisible(on display: CGRect, in entries: [[String: Any]]) -> Bool {
+        entries.contains { entry in
+            guard let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == mainMenuWindowLayer,
+                  (entry[kCGWindowOwnerName as String] as? String) == "Window Server",
+                  let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds) else { return false }
+            return abs(frame.minX - display.minX) <= 4
+                && abs(frame.minY - display.minY) <= 4
+                && abs(frame.width - display.width) <= 8
+                && frame.height >= 16 && frame.height <= 64
+        }
     }
 
     static func coversDisplay(_ window: CGRect, _ display: CGRect, allowingTopInset: Bool = false) -> Bool {

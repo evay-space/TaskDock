@@ -5,6 +5,8 @@ import ObjectiveC.runtime
 /// Unsupported systems keep NSPanel's original implementation.
 class TaskbarAppearancePanel: NSPanel {
     var permitsExperimentalGlass = false
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 }
 
 enum TaskbarExperimentalGlass {
@@ -81,6 +83,7 @@ enum TaskbarExperimentalGlass {
 /// Glass is a native sibling beneath the hosting view, never an offscreen SwiftUI image.
 final class TaskbarNativeContentView: NSView {
     let hosting: NSView
+    weak var glassAnchor: TaskbarGlassAnchorView?
 
     init(hosting: NSView) {
         self.hosting = hosting
@@ -94,6 +97,16 @@ final class TaskbarNativeContentView: NSView {
     func attachGlass(_ glass: NSView) {
         guard glass.superview !== self else { return }
         addSubview(glass, positioned: .below, relativeTo: hosting)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        glassAnchor?.synchronizeAfterWindowGeometryChange()
+    }
+
+    override func layout() {
+        super.layout()
+        glassAnchor?.synchronizeAfterWindowGeometryChange()
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -135,6 +148,8 @@ final class TaskbarGlassAnchorView: NSView {
     private weak var lastWindow: NSWindow?
     private var lastAnchorHeight: CGFloat = 0
     private var lastAnchorY: CGFloat = 0
+    private var windowResizeObserver: NSObjectProtocol?
+    private var windowMoveObserver: NSObjectProtocol?
 
     private static func makeGlass() -> NSView {
         if #available(macOS 26, *) {
@@ -161,6 +176,7 @@ final class TaskbarGlassAnchorView: NSView {
         effect.appearance = TaskDockAppearance.fixed
         effect.alphaValue = 0.7
         effect.wantsLayer = true
+        effect.layer?.cornerCurve = .continuous
         effect.layer?.masksToBounds = true
         return effect
     }
@@ -182,8 +198,71 @@ final class TaskbarGlassAnchorView: NSView {
 
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { nil }
-    deinit { stopWidthAnimation() }
+    deinit {
+        stopWidthAnimation()
+        removeWindowObservers()
+    }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func removeWindowObservers() {
+        if let windowResizeObserver {
+            NotificationCenter.default.removeObserver(windowResizeObserver)
+            self.windowResizeObserver = nil
+        }
+        if let windowMoveObserver {
+            NotificationCenter.default.removeObserver(windowMoveObserver)
+            self.windowMoveObserver = nil
+        }
+    }
+
+    private func installWindowObservers(for window: NSWindow?) {
+        removeWindowObservers()
+        guard let window else { return }
+        windowResizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            self?.synchronizeAfterWindowGeometryChange()
+        }
+        windowMoveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            self?.synchronizeAfterWindowGeometryChange()
+        }
+    }
+
+    func synchronizeAfterWindowGeometryChange() {
+        guard let window, let root = window.contentView as? TaskbarNativeContentView else { return }
+        guard animatesWidthChanges else {
+            synchronizeGlass(fromLiveWave: false)
+            return
+        }
+        let anchorFrame = convert(bounds, to: root)
+        let hidden = isHiddenOrHasHiddenAncestor || bounds.isEmpty
+        lastAnchorY = anchorFrame.minY
+        lastAnchorHeight = anchorFrame.height
+
+        if let backdropBlur, backdropBlur.isHidden != hidden { backdropBlur.isHidden = hidden }
+        if glass.isHidden != hidden { glass.isHidden = hidden }
+        if tintView.isHidden != hidden { tintView.isHidden = hidden }
+
+        guard !hidden else { return }
+
+        if animStartTime != nil {
+            tickWidthAnimation(now: CACurrentMediaTime())
+        } else {
+            let windowMinX = window.frame.minX
+            let targetScreenMinX = windowMinX + anchorFrame.minX + leadingInset
+            let targetScreenMaxX = windowMinX + anchorFrame.maxX - trailingInset
+            currentScreenMinX = targetScreenMinX
+            currentScreenMaxX = targetScreenMaxX
+            applyScreenBounds(
+                minX: targetScreenMinX,
+                maxX: targetScreenMaxX,
+                windowMinX: windowMinX,
+                rootWidth: root.bounds.width
+            )
+        }
+    }
 
     func configure(cornerRadius: CGFloat, opacity: Double, tintOpacity: Double = 0,
                    leadingInset: CGFloat = 0, trailingInset: CGFloat = 0,
@@ -233,6 +312,10 @@ final class TaskbarGlassAnchorView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        installWindowObservers(for: window)
+        if let root = window?.contentView as? TaskbarNativeContentView {
+            root.glassAnchor = self
+        }
         synchronizeGlass(fromLiveWave: false)
     }
 
@@ -243,6 +326,7 @@ final class TaskbarGlassAnchorView: NSView {
 
     func detachGlass() {
         stopWidthAnimation()
+        removeWindowObservers()
         currentScreenMinX = nil
         currentScreenMaxX = nil
         glass.removeFromSuperview()
@@ -255,35 +339,30 @@ final class TaskbarGlassAnchorView: NSView {
             detachGlass()
             return
         }
+        if root.glassAnchor !== self { root.glassAnchor = self }
         let anchorFrame = convert(bounds, to: root)
         let hidden = isHiddenOrHasHiddenAncestor || bounds.isEmpty
 
-        let containerFrame: NSRect
-        if animatesWidthChanges {
-            containerFrame = NSRect(x: 0, y: anchorFrame.minY, width: root.bounds.width, height: anchorFrame.height)
-        } else {
-            containerFrame = anchorFrame
-        }
-
         if let backdropBlur {
             root.attachGlass(backdropBlur)
-            if backdropBlur.frame != containerFrame { backdropBlur.frame = containerFrame }
             if backdropBlur.isHidden != hidden { backdropBlur.isHidden = hidden }
         }
         root.attachGlass(glass)
-        if glass.frame != containerFrame { glass.frame = containerFrame }
         if glass.isHidden != hidden { glass.isHidden = hidden }
         root.attachGlass(tintView)
-        if tintView.frame != containerFrame { tintView.frame = containerFrame }
         if tintView.isHidden != hidden { tintView.isHidden = hidden }
 
         if !animatesWidthChanges || hidden {
             stopWidthAnimation()
             currentScreenMinX = nil
             currentScreenMaxX = nil
-            let visible = CGRect(x: leadingInset, y: 0,
-                width: max(0, containerFrame.width - leadingInset - trailingInset), height: containerFrame.height)
-            updateMask(canvasSize: containerFrame.size, visible: visible)
+            let visible = CGRect(
+                x: anchorFrame.minX + leadingInset,
+                y: anchorFrame.minY,
+                width: max(0, anchorFrame.width - leadingInset - trailingInset),
+                height: anchorFrame.height
+            )
+            applyPillFrame(visible)
             return
         }
 
@@ -306,7 +385,7 @@ final class TaskbarGlassAnchorView: NSView {
             currentScreenMinX = targetScreenMinX
             currentScreenMaxX = targetScreenMaxX
             applyScreenBounds(minX: targetScreenMinX, maxX: targetScreenMaxX,
-                windowMinX: windowMinX, containerSize: containerFrame.size)
+                windowMinX: windowMinX, rootWidth: root.bounds.width)
             return
         }
 
@@ -319,7 +398,7 @@ final class TaskbarGlassAnchorView: NSView {
                 currentScreenMinX = targetScreenMinX
                 currentScreenMaxX = targetScreenMaxX
                 applyScreenBounds(minX: targetScreenMinX, maxX: targetScreenMaxX,
-                    windowMinX: windowMinX, containerSize: containerFrame.size)
+                    windowMinX: windowMinX, rootWidth: root.bounds.width)
             }
             return
         }
@@ -346,11 +425,13 @@ final class TaskbarGlassAnchorView: NSView {
         } else if animStartTime != nil {
             tickWidthAnimation(now: CACurrentMediaTime())
         } else {
+            currentScreenMinX = targetScreenMinX
+            currentScreenMaxX = targetScreenMaxX
             applyScreenBounds(
-                minX: currentScreenMinX ?? targetScreenMinX,
-                maxX: currentScreenMaxX ?? targetScreenMaxX,
+                minX: targetScreenMinX,
+                maxX: targetScreenMaxX,
                 windowMinX: windowMinX,
-                containerSize: containerFrame.size
+                rootWidth: root.bounds.width
             )
         }
     }
@@ -361,8 +442,9 @@ final class TaskbarGlassAnchorView: NSView {
         }
         let duration = max(0.01, MinimalTaskbarSizing.widthAnimationDuration)
         let raw = min(1, max(0, CGFloat((now - start) / duration)))
-        // Smooth ease-out cubic matches native macOS Dock width settling.
-        let eased = 1 - pow(1 - raw, 3)
+        // Crisp ease-out quartic: reaches ~80% in the first 35ms so the glass pill
+        // hugs disappearing task capsules immediately with zero trailing lag.
+        let eased = 1 - pow(1 - raw, 4)
         let minX = animStartScreenMinX + (animTargetScreenMinX - animStartScreenMinX) * eased
         let maxX = animStartScreenMaxX + (animTargetScreenMaxX - animStartScreenMaxX) * eased
         return (minX, maxX, raw >= 1)
@@ -399,7 +481,7 @@ final class TaskbarGlassAnchorView: NSView {
     }
 
     private func tickWidthAnimation(now: CFTimeInterval) {
-        guard let window, window.contentView is TaskbarNativeContentView else {
+        guard let window, let root = window.contentView as? TaskbarNativeContentView else {
             stopWidthAnimation()
             return
         }
@@ -410,18 +492,56 @@ final class TaskbarGlassAnchorView: NSView {
             minX: result.minX,
             maxX: result.maxX,
             windowMinX: window.frame.minX,
-            containerSize: glass.frame.size
+            rootWidth: root.bounds.width
         )
         if result.finished {
             stopWidthAnimation()
         }
     }
 
-    private func applyScreenBounds(minX: CGFloat, maxX: CGFloat, windowMinX: CGFloat, containerSize: CGSize) {
-        let localMinX = max(0, min(containerSize.width, minX - windowMinX))
-        let localMaxX = max(localMinX, min(containerSize.width, maxX - windowMinX))
-        let visible = CGRect(x: localMinX, y: 0, width: localMaxX - localMinX, height: containerSize.height)
-        updateMask(canvasSize: containerSize, visible: visible)
+    private func applyScreenBounds(minX: CGFloat, maxX: CGFloat, windowMinX: CGFloat, rootWidth: CGFloat) {
+        let localMinX = max(0, min(rootWidth, minX - windowMinX))
+        let localMaxX = max(localMinX, min(rootWidth, maxX - windowMinX))
+        let visible = CGRect(
+            x: localMinX,
+            y: lastAnchorY,
+            width: max(0, localMaxX - localMinX),
+            height: lastAnchorHeight
+        )
+        applyPillFrame(visible)
+    }
+
+    /// Size NSGlassEffectView directly to the visible pill rect so macOS Liquid Glass
+    /// renders its full 360° specular rim and corner refraction on both ends, while
+    /// keeping NSVisualEffectView (`backdropBlur`) and `tintView` at full root width
+    /// with GPU-only CALayer masking/frames to avoid WindowServer blur reallocations.
+    private func applyPillFrame(_ visible: CGRect) {
+        let radius = min(appliedCornerRadius ?? 0, visible.width / 2, visible.height / 2)
+        let rootWidth = window?.contentView?.bounds.width ?? visible.maxX
+        let fullContainer = CGRect(x: 0, y: visible.minY, width: max(rootWidth, visible.maxX), height: visible.height)
+        let localVisible = CGRect(x: visible.minX, y: 0, width: visible.width, height: visible.height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if glass.layer?.mask != nil { glass.layer?.mask = nil }
+        maskedBounds = nil
+        if let backdropBlur {
+            if backdropBlur.frame != fullContainer { backdropBlur.frame = fullContainer }
+            blurMask.frame = localVisible
+            blurMask.cornerRadius = radius
+            if backdropBlur.layer?.mask !== blurMask {
+                backdropBlur.layer?.mask = blurMask
+            }
+        }
+        if glass.frame != visible { glass.frame = visible }
+        if #available(macOS 26, *), let effect = glass as? NSGlassEffectView {
+            if effect.cornerRadius != radius { effect.cornerRadius = radius }
+        } else if glass.layer?.cornerRadius != radius {
+            glass.layer?.cornerRadius = radius
+        }
+        if tintView.frame != fullContainer { tintView.frame = fullContainer }
+        if tintLayer.frame != localVisible { tintLayer.frame = localVisible }
+        if tintLayer.cornerRadius != radius { tintLayer.cornerRadius = radius }
+        CATransaction.commit()
     }
 
     // The visible pill can grow without resizing either native effect view on

@@ -24,18 +24,22 @@ final class WindowProgressScanner: @unchecked Sendable {
     // Used only on TaskbarPanelController's serial progress queue. Some apps remove
     // utility panels from AXWindows when inactive, although their AX elements remain readable.
     private var retainedByPID: [pid_t: [RetainedIndicator]] = [:]
+    private var scanTick: UInt64 = 0
 
     func clear() {
         retainedByPID.removeAll()
+        scanTick = 0
     }
 
     func scan(_ candidates: [WindowProgressCandidate]) -> [String: Double] {
+        scanTick &+= 1
         var result: [String: Double] = [:]
         let grouped = Dictionary(grouping: candidates, by: \.pid)
         retainedByPID = retainedByPID.filter { grouped[$0.key] != nil }
         for (pid, targets) in grouped {
+            let bundleIdentifier = targets[0].bundleIdentifier
             // Browser downloads are separate task items, never window overlays.
-            if let bundleIdentifier = targets[0].bundleIdentifier,
+            if let bundleIdentifier,
                ["com.google.Chrome", "com.microsoft.edgemac", "com.apple.Safari"].contains(bundleIdentifier) {
                 continue
             }
@@ -47,6 +51,13 @@ final class WindowProgressScanner: @unchecked Sendable {
                 guard let value = Self.progressValue(in: item.indicator) else { return true }
                 result[item.targetID] = max(result[item.targetID] ?? 0, value)
                 return false
+            }
+            let isPriorityApp = bundleIdentifier == "com.apple.finder"
+                || bundleIdentifier == "com.apple.archiveutility"
+                || targets.contains(where: \.isFocused)
+            if retained.isEmpty && !isPriorityApp && (scanTick % 3 != 0) {
+                retainedByPID[pid] = retained
+                continue
             }
             let application = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(application, 0.15)

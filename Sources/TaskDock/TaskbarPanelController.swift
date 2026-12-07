@@ -22,11 +22,15 @@ final class TaskbarPanelController {
 
     private let permissionService = AccessibilityPermissionService()
     private let windowService = AXWindowService()
-    private let dockGeometryService = DockGeometryService()
     private let settings = SettingsStore()
     private let dockFavoritesSync = DockFavoritesSyncService()
     private var lastDockFavoritesPollAt = Date.distantPast
     private var lastDockFavoritesSnapshot: DockFavoritesSyncService.Snapshot?
+    private var lastDockPlistModified: Date?
+    private var lastDockRunningSignature: Int?
+    private var lastSafariPlistModified: Date?
+    private var lastSafariPlistSize: Int?
+    private var lastSafariFullParseAt = Date.distantPast
     private var pendingDockFavoritesPush: DispatchWorkItem?
     private let systemDockVisibility = SystemDockVisibilityController()
     private var nativeReservationWasActive = false
@@ -70,10 +74,7 @@ final class TaskbarPanelController {
     private let recentAppPopoverState = RecentAppPopoverState()
     private let favoriteFolderPopoverState = FavoriteFolderPopoverState()
     private var runningApplicationIDs: Set<String> = []
-    private var recentWindowFocusDates: [String: Date] = [:]
     private var hostingView: NSHostingView<TaskbarView>?
-    private var dockFinderPanel: NSPanel?
-    private var dockFinderHostingView: NSHostingView<TaskbarView>?
     private var settingsWindowController: SettingsWindowController?
     private var reorderRefreshPauseUntil: Date?
     private var favoriteHoverActiveUntil: Date?
@@ -91,6 +92,8 @@ final class TaskbarPanelController {
     private var shortcutMonitor: ModifierDoubleTapMonitor?
     private var layoutSwitchHotKeyMonitor: GlobalMinimizeHotKeyMonitor?
     private var registeredLayoutSwitchShortcut: String?
+    private var systemDockSwitchHotKeyMonitor: GlobalMinimizeHotKeyMonitor?
+    private var registeredSystemDockSwitchShortcut: String?
     private var minimizeHotKeyMonitor: GlobalMinimizeHotKeyMonitor?
     private var minimizeShortcutEnabled: Bool?
     private var registeredMinimizeShortcut: String?
@@ -108,9 +111,6 @@ final class TaskbarPanelController {
     private var appliedLayoutMode: TaskDockLayoutMode?
     private var minimalCanvasWidth: CGFloat?
     private var minimalPanelResize: DispatchWorkItem?
-    private var stableDockGeometry: DockGeometrySnapshot?
-    private var pendingDockGeometry: DockGeometrySnapshot?
-    private var pendingDockGeometrySince: Date?
 
     private static let focusObserverCallback: AXObserverCallback = { _, element, notification, context in
         guard let context else { return }
@@ -136,11 +136,6 @@ final class TaskbarPanelController {
         hostingView = hosting
         let panel = makePanel(contentView: hosting)
         self.panel = panel
-
-        let finderView = makeTaskbarView(windows: [], showsFavorites: false, showsControls: false, showsEmptyState: false)
-        let finderHosting = NSHostingView(rootView: finderView)
-        dockFinderHostingView = finderHosting
-        dockFinderPanel = makePanel(contentView: finderHosting)
         optionHotKeyMonitor = OptionWindowHotKeyMonitor { [weak self] target in
             self?.shortcutMonitor?.cancelLongOptionHold()
             switch target {
@@ -150,7 +145,7 @@ final class TaskbarPanelController {
         }
         minimizeHotKeyMonitor = GlobalMinimizeHotKeyMonitor { [weak self] in
             self?.shortcutMonitor?.cancelLongOptionHold()
-            guard UserDefaults.standard.object(forKey: "taskdock.optionDEnabledV1") as? Bool ?? true else { return }
+            guard MinimizeShortcutSettings.isEnabled() else { return }
             self?.performTrialAction { self?.toggleAllAppVisibility() }
         }
         synchronizeMinimizeShortcut()
@@ -162,9 +157,15 @@ final class TaskbarPanelController {
             self.setLayoutMode(self.settings.layoutMode == .minimal ? .taskbar : .minimal)
         }
         synchronizeLayoutSwitchShortcut()
+        systemDockSwitchHotKeyMonitor = GlobalMinimizeHotKeyMonitor(id: 3) { [weak self] in
+            guard let self, SystemDockSwitchShortcutSettings.isEnabled() else { return }
+            self.shortcutMonitor?.cancelLongOptionHold()
+            self.toggleTaskbarVisibility()
+        }
+        synchronizeSystemDockSwitchShortcut()
         shortcutMonitor = ModifierDoubleTapMonitor(
             settings: settings,
-            onDoubleTap: { [weak self] in self?.toggleTaskbarVisibility() },
+            onDoubleTap: {},
             onOptionHoldChanged: { [weak self] isHeld in self?.setOptionShortcutsVisible(isHeld) },
             onLongOptionHold: { [weak self] in self?.checkOverlappingWindowsOnDemand() }
         )
@@ -230,6 +231,9 @@ final class TaskbarPanelController {
         layoutSwitchHotKeyMonitor?.stop()
         layoutSwitchHotKeyMonitor = nil
         registeredLayoutSwitchShortcut = nil
+        systemDockSwitchHotKeyMonitor?.stop()
+        systemDockSwitchHotKeyMonitor = nil
+        registeredSystemDockSwitchShortcut = nil
         systemDockVisibility.restore()
         pendingLayoutRefreshToken = nil
         timer?.invalidate()
@@ -261,7 +265,6 @@ final class TaskbarPanelController {
         minimalPanelResize = nil
         minimalCanvasWidth = nil
         panel?.orderOut(nil)
-        dockFinderPanel?.orderOut(nil)
         isSuppressedForFullscreen = false
         lastFullscreenVisibilityCheckAt = .distantPast
     }
@@ -414,24 +417,9 @@ final class TaskbarPanelController {
             windowService.clearWindowSpaceReservations(restore: true, windows: [])
             appliedLayoutMode = settings.layoutMode
             panel.appearance = TaskDockAppearance.fixed
-            dockFinderPanel?.appearance = TaskDockAppearance.fixed
-            if settings.layoutMode == .dockCompanion {
-                stableDockGeometry = nil
-                pendingDockGeometry = nil
-                pendingDockGeometrySince = nil
-            }
         }
 
-        if settings.layoutMode == .dockCompanion {
-            minimalPanelResize?.cancel()
-            minimalPanelResize = nil
-            minimalCanvasWidth = nil
-            repositionBesideDock(on: screen)
-            return
-        }
-        dockFinderPanel?.orderOut(nil)
         panel.level = taskbarPanelLevel
-        dockFinderPanel?.level = taskbarPanelLevel
 
         let scale = settings.taskbarHeight / SettingsStore.layoutReferenceTaskbarHeight
         // Keep the transparent side margins inside the window so magnified
@@ -441,7 +429,7 @@ final class TaskbarPanelController {
             reducesMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         let sharedHeadroom = FavoriteMagnificationLayout.headroom(for: scale, peakScale: peakScale)
         let headroom = settings.layoutMode == .minimal
-            ? max(sharedHeadroom, SmallBubbleMetrics.height + SmallBubbleMetrics.iconGap + 2)
+            ? max(sharedHeadroom, SmallBubbleMetrics.height + SmallBubbleMetrics.iconGap + SmallBubbleMetrics.shadowOutset)
             : FavoriteMagnificationLayout.headroom(for: scale, peakScale: settings.favoriteMagnificationScale)
         let height = settings.taskbarHeight + headroom
         let transparentSideSpace = permissionService.isTrusted
@@ -449,139 +437,25 @@ final class TaskbarPanelController {
         let compactWidth = settings.layoutMode == .minimal
             ? min(screenFrame.width, max(64, minimalTaskbarWidth()) + transparentSideSpace)
             : screenFrame.width
-        let origin = NSPoint(x: screenFrame.midX - compactWidth / 2, y: screenFrame.minY)
-        let frame = NSRect(origin: origin, size: NSSize(width: compactWidth, height: height))
+        // Keep the transparent borderless panel at full screen width so opening or
+        // closing windows never triggers synchronous WindowServer backing-store
+        // reallocations or NSWindow resize storms mid-animation.
+        let panelWidth = screenFrame.width
+        let origin = NSPoint(x: screenFrame.minX, y: screenFrame.minY)
+        let frame = NSRect(origin: origin, size: NSSize(width: panelWidth, height: height))
         let previousCanvasWidth = minimalCanvasWidth
         minimalCanvasWidth = settings.layoutMode == .minimal ? compactWidth : nil
-        let canAnimateWidth = minimalCanvasWidth != nil && !layoutChanged
-            && panel.isVisible && panel.frame.width > 4
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            && abs(panel.frame.midX - screenFrame.midX) <= 1
-            && abs(panel.frame.minY - origin.y) < 0.5
-            && abs(panel.frame.height - height) < 0.5
-        if canAnimateWidth, previousCanvasWidth == compactWidth, minimalPanelResize != nil { return }
+        if let previousCanvasWidth, settings.layoutMode == .minimal,
+           abs(previousCanvasWidth - compactWidth) >= 0.5 {
+            // Keep the main thread clear of periodic AX polling during the 120Hz glass transition.
+            let settleUntil = Date().addingTimeInterval(MinimalTaskbarSizing.widthAnimationDuration + 0.06)
+            if settleUntil > minimalHoverMotionUntil {
+                minimalHoverMotionUntil = settleUntil
+            }
+        }
         minimalPanelResize?.cancel()
         minimalPanelResize = nil
-        guard canAnimateWidth, let previousCanvasWidth,
-              abs(previousCanvasWidth - compactWidth) >= 0.5,
-              compactWidth < panel.frame.width - 0.5 else {
-            // Growing (any delta) expands the transparent panel host immediately so the
-            // screen-anchored 120Hz glass animation always has full room without clipping.
-            setPanelFrameIfNeeded(frame)
-            return
-        }
-
-        // Shrinking keeps the wider host while the glass pill animates inward,
-        // then trims the invisible transparent margins once settled.
-        let resize = DispatchWorkItem { [weak self, weak panel] in
-            guard let self, let panel, self.panel === panel,
-                  self.minimalCanvasWidth == compactWidth else { return }
-            self.minimalPanelResize = nil
-            self.setPanelFrameIfNeeded(frame)
-        }
-        minimalPanelResize = resize
-        DispatchQueue.main.asyncAfter(deadline: .now() + MinimalTaskbarSizing.widthAnimationDuration + 0.04,
-            execute: resize)
-    }
-
-    private func repositionBesideDock(on screen: NSScreen) {
-        let screenFrame = screen.visibleFrame
-        if !settings.dockCompanionOverlayEnabled {
-            panel?.level = .floating
-            dockFinderPanel?.level = .floating
-        }
-        guard let observedDockGeometry = dockGeometryService.bottomDockGeometry(
-            on: screen,
-            minimizedWindowCount: windows.filter(\.isMinimized).count
-        ) else {
-            // Accessibility can briefly omit the Dock during login/relaunch.
-            // Keep TaskDock usable at the bottom-right until the next refresh.
-            if !settings.dockCompanionShowsBottomBar && otherWindows.isEmpty {
-                panel?.orderOut(nil)
-                dockFinderPanel?.orderOut(nil)
-                return
-            }
-            let fallbackWidth = min(screenFrame.width - 24, taskbarDesiredWidth(for: otherWindows, showsFavorites: false, showsControls: true))
-            let fallbackDockHeight = DockCompanionSizing.baselineDockHeight
-            let fallbackHeight = DockCompanionSizing.panelHeight(for: fallbackDockHeight)
-            settings.dockCompanionHeight = fallbackDockHeight
-            setPanelFrameIfNeeded(NSRect(
-                x: screenFrame.maxX - fallbackWidth - 4,
-                y: screenFrame.minY + 4,
-                width: fallbackWidth,
-                height: fallbackHeight
-            ), animated: shouldAnimateDockPanel(panel))
-            dockFinderPanel?.orderOut(nil)
-            return
-        }
-        let dockFrame = stabilizedDockFrame(for: observedDockGeometry)
-
-        let overlayEnabled = settings.dockCompanionOverlayEnabled && dockFrame.width >= 360
-        let dockPanelLevel: NSWindow.Level = overlayEnabled ? .statusBar : .floating
-        panel?.level = dockPanelLevel
-        dockFinderPanel?.level = dockPanelLevel
-
-        let gap: CGFloat = 2
-        let edgeInset: CGFloat = 4
-        let rightSpace = max(0, screenFrame.maxX - dockFrame.maxX - gap - edgeInset)
-        let leftSpace = max(0, dockFrame.minX - screenFrame.minX - gap - edgeInset)
-        let baseHeight = min(max(dockFrame.height, 34), 96)
-        if abs(settings.dockCompanionHeight - baseHeight) > 0.5 {
-            settings.dockCompanionHeight = baseHeight
-        }
-
-        let rightDesiredWidth = taskbarDesiredWidth(for: otherWindows, showsFavorites: false, showsControls: true)
-        let hasBottomBar = settings.dockCompanionShowsBottomBar
-        let shouldShowRightPanel = hasBottomBar || !otherWindows.isEmpty
-        let leftDesiredWidth = taskbarDesiredWidth(for: finderWindows, showsFavorites: false, showsControls: false)
-        let shouldShowLeftPanel = !finderWindows.isEmpty && (!overlayEnabled ? leftSpace >= 80 : true)
-        let overlayHasBothSides = shouldShowLeftPanel && shouldShowRightPanel
-        let overlayMaximumWidth = dockFrame.width * (overlayHasBothSides ? 0.46 : 0.78)
-        var rightWidth = hasBottomBar
-            ? min(rightDesiredWidth, max(180, rightSpace))
-            : min(rightDesiredWidth, rightSpace)
-        var leftWidth = shouldShowLeftPanel ? min(leftDesiredWidth, leftSpace) : 0
-        if overlayEnabled {
-            let availableDockWidth = max(0, dockFrame.width - 12)
-            rightWidth = shouldShowRightPanel ? min(rightDesiredWidth, overlayMaximumWidth) : 0
-            leftWidth = shouldShowLeftPanel ? min(leftDesiredWidth, overlayMaximumWidth) : 0
-            let combinedWidth = rightWidth + leftWidth
-            if combinedWidth > availableDockWidth, combinedWidth > 0 {
-                let fitScale = availableDockWidth / combinedWidth
-                rightWidth *= fitScale
-                leftWidth *= fitScale
-            }
-        }
-        if shouldShowRightPanel {
-            setPanelFrameIfNeeded(NSRect(
-                x: overlayEnabled
-                    ? dockFrame.maxX - rightWidth - edgeInset
-                    : min(dockFrame.maxX + gap, screenFrame.maxX - rightWidth - edgeInset),
-                y: dockFrame.minY,
-                width: rightWidth,
-                height: DockCompanionSizing.panelHeight(for: baseHeight)
-            ), animated: shouldAnimateDockPanel(panel), animationDuration: 0.2)
-        } else {
-            panel?.orderOut(nil)
-        }
-
-        if !shouldShowLeftPanel || leftWidth < 1 {
-            dockFinderPanel?.orderOut(nil)
-        } else {
-            setPanelFrameIfNeeded(
-                NSRect(
-                    x: overlayEnabled
-                        ? dockFrame.minX + edgeInset
-                        : dockFrame.minX - gap - leftWidth,
-                    y: dockFrame.minY,
-                    width: leftWidth,
-                    height: DockCompanionSizing.panelHeight(for: baseHeight)
-                ),
-                panel: dockFinderPanel,
-                animated: shouldAnimateDockPanel(dockFinderPanel),
-                animationDuration: 0.2
-            )
-        }
+        setPanelFrameIfNeeded(frame)
     }
 
     private func minimalTaskbarWidth() -> CGFloat {
@@ -589,7 +463,17 @@ final class TaskbarPanelController {
         let grouped = Dictionary(grouping: taskbarWindows, by: \.appKey)
         let idleCount = settings.displayedFavoriteApps.filter { grouped[$0.id] == nil }.count
         let widths = grouped.flatMap { appID, group -> [CGFloat] in
-            if group.count == 1 || settings.singleIconAppIDs.contains(appID) { return [MinimalTaskbarSizing.iconSlotWidth * scale] }
+            let showsAsCapsules = group.count > 1 || group.contains {
+                ($0.bundleIdentifier == "com.apple.finder" && !$0.isTrashWindow)
+                    || UURemoteWindowPolicy.isConnectedDeviceWindow(
+                        bundleIdentifier: $0.bundleIdentifier,
+                        title: $0.title,
+                        applicationName: $0.applicationName
+                    )
+            }
+            if !showsAsCapsules || settings.singleIconAppIDs.contains(appID) {
+                return [MinimalTaskbarSizing.iconSlotWidth * scale]
+            }
             if settings.taskbarCollapseSameAppWindows && group.count >= 3 {
                 return [minimalItemWidth("\(group[0].applicationName) (\(group.count))", scale: scale)]
             }
@@ -615,99 +499,6 @@ final class TaskbarPanelController {
 
     private func minimalItemWidth(_ title: String, scale: CGFloat) -> CGFloat {
         settings.taskbarWindowWidth(title: title, scale: scale)
-    }
-
-    private func taskbarDesiredWidth(
-        for displayedWindows: [WindowModel],
-        showsFavorites: Bool,
-        showsControls: Bool
-    ) -> CGFloat {
-        let isDockCompanion = settings.layoutMode == .dockCompanion
-        let dockHeight = isDockCompanion
-            ? settings.dockCompanionHeight
-            : DockCompanionSizing.baselineDockHeight
-        let panelScale = isDockCompanion ? DockCompanionSizing.scale(for: dockHeight) : 1
-        let preferredItemWidth = isDockCompanion
-            ? DockCompanionSizing.preferredItemWidth(for: dockHeight)
-            : 174
-        let shelfApps = isDockCompanion ? settings.favoriteApps : settings.displayedFavoriteApps
-        let favoriteWidth: CGFloat
-        if !showsFavorites {
-            favoriteWidth = 0
-        } else if isDockCompanion {
-            favoriteWidth = shelfApps.isEmpty ? 0
-                : CGFloat(shelfApps.count) * 32
-                    + CGFloat(max(shelfApps.count - 1, 0)) * 2 + 14
-        } else {
-            favoriteWidth = TaskbarFavoriteLaneLayout.contentWidth(
-                appCount: shelfApps.count,
-                folderCount: showsControls ? settings.favoriteFolders.count : 0,
-                showsTrash: showsControls,
-                showsApplications: showsControls && settings.layoutMode == .taskbar) + 5
-        }
-        let recentApplicationWidth: CGFloat = showsFavorites || isDockCompanion || !showsControls
-            ? 0 : 40
-        let resolvedShowsControls = showsControls && (!isDockCompanion || settings.dockCompanionShowsBottomBar)
-        let controlsAndPadding: CGFloat
-        if isDockCompanion {
-            if showsControls {
-                controlsAndPadding = (settings.dockCompanionShowsBottomBar ? 48 : 8) * panelScale
-            } else {
-                controlsAndPadding = 0
-            }
-        } else {
-            controlsAndPadding = (resolvedShowsControls ? 48 : 16) * panelScale
-                + favoriteWidth + recentApplicationWidth
-        }
-        let spacing = isDockCompanion ? DockCompanionSizing.itemSpacing(for: dockHeight) : 4
-        let displayCount = isDockCompanion
-            ? FusionDisplayPolicy.displayCount(
-                appKeys: displayedWindows.map(\.appKey),
-                collapseThreshold: settings.dockCompanionCollapseThreshold
-            )
-            : settings.taskbarCollapseSameAppWindows
-                ? FusionDisplayPolicy.displayCount(
-                    appKeys: displayedWindows.map(\.appKey), collapseThreshold: 3)
-                : displayedWindows.count
-        let itemSpacing = CGFloat(max(displayCount - 1, 0)) * spacing
-        if !permissionService.isTrusted { return 600 }
-        if displayCount == 0 { return resolvedShowsControls ? controlsAndPadding : 0 }
-        return CGFloat(displayCount) * preferredItemWidth + itemSpacing + controlsAndPadding
-    }
-
-    private func stabilizedDockFrame(for observed: DockGeometrySnapshot) -> CGRect {
-        if stableDockGeometry == nil {
-            if !observed.isMagnified {
-                stableDockGeometry = observed
-            }
-            return observed.frame
-        }
-        guard let stableDockGeometry else { return observed.frame }
-
-        if observed.isMagnified {
-            return stableDockGeometry.frame
-        }
-        if observed.layoutSignature == stableDockGeometry.layoutSignature {
-            pendingDockGeometry = nil
-            pendingDockGeometrySince = nil
-            return stableDockGeometry.frame
-        }
-
-        if pendingDockGeometry?.layoutSignature != observed.layoutSignature {
-            pendingDockGeometry = observed
-            pendingDockGeometrySince = Date()
-            return stableDockGeometry.frame
-        }
-        pendingDockGeometry = observed
-        guard let pendingDockGeometrySince,
-              Date().timeIntervalSince(pendingDockGeometrySince) >= 1.5 else {
-            return stableDockGeometry.frame
-        }
-
-        self.stableDockGeometry = observed
-        pendingDockGeometry = nil
-        self.pendingDockGeometrySince = nil
-        return observed.frame
     }
 
     private func setPanelFrameIfNeeded(
@@ -736,66 +527,10 @@ final class TaskbarPanelController {
         }
     }
 
-    private func shouldAnimateDockPanel(_ panel: NSPanel?) -> Bool {
-        guard let panel else { return false }
-        return panel.isVisible && panel.frame.width > 4 && panel.frame.height > 4
-    }
-
-    private var dockCompanionWindows: [WindowModel] {
-        let countsByApp = Dictionary(grouping: windows, by: \.appKey).mapValues(\.count)
-        let availableAppKeys = Set(countsByApp.keys)
-        let recentIDs: Set<String>
-        if settings.dockCompanionShowsRecentWindows {
-            let candidates = windows.map { window in
-                FusionDisplayPolicy.Candidate(
-                    id: window.id,
-                    appKey: window.appKey,
-                    isFocused: window.isFocused,
-                    isAllowedOnRight: settings.dockCompanionSide(
-                        for: window.appKey, availableAppKeys: availableAppKeys
-                    ) == .right
-                )
-            }
-            recentIDs = FusionDisplayPolicy.recentWindowIDs(
-                from: candidates,
-                focusedAt: recentWindowFocusDates,
-                minimumWindowCount: settings.dockCompanionMinimumWindowCount,
-                now: Date()
-            )
-        } else {
-            recentIDs = []
-        }
-        return windows.filter {
-            let isFinder = $0.bundleIdentifier == "com.apple.finder" && !$0.isTrashWindow
-            guard isFinder || $0.isTrashWindow || countsByApp[$0.appKey, default: 0] >= settings.dockCompanionMinimumWindowCount
-                    || recentIDs.contains($0.id) else {
-                return false
-            }
-            return settings.dockCompanionSide(
-                for: $0.appKey,
-                availableAppKeys: availableAppKeys
-            ) != .hidden
-        }
-    }
-
-    private var finderWindows: [WindowModel] {
-        let availableAppKeys = Set(windows.map(\.appKey))
-        return dockCompanionWindows.filter {
-            settings.dockCompanionSide(for: $0.appKey, availableAppKeys: availableAppKeys) == .left
-        }
-    }
-
-    private var otherWindows: [WindowModel] {
-        let availableAppKeys = Set(windows.map(\.appKey))
-        return dockCompanionWindows.filter {
-            settings.dockCompanionSide(for: $0.appKey, availableAppKeys: availableAppKeys) == .right
-        }
-    }
-
     private func synchronizeMinimizeShortcut() {
-        let enabled = UserDefaults.standard.object(forKey: "taskdock.optionDEnabledV1") as? Bool ?? true
+        let enabled = MinimizeShortcutSettings.isEnabled()
         let shortcut = MinimizeShortcutSettings.current()
-        let identifier = "\(shortcut.keyCode):\(shortcut.modifiers)"
+        let identifier = enabled ? "\(shortcut.keyCode):\(shortcut.modifiers)" : "disabled"
         guard enabled != minimizeShortcutEnabled || identifier != registeredMinimizeShortcut else { return }
         minimizeShortcutEnabled = enabled
         registeredMinimizeShortcut = identifier
@@ -815,10 +550,24 @@ final class TaskbarPanelController {
         }
     }
 
+    private func synchronizeSystemDockSwitchShortcut() {
+        let enabled = SystemDockSwitchShortcutSettings.isEnabled()
+        let shortcut = SystemDockSwitchShortcutSettings.current()
+        let identifier = enabled ? "\(shortcut.keyCode):\(shortcut.modifiers)" : nil
+        guard identifier != registeredSystemDockSwitchShortcut else { return }
+        registeredSystemDockSwitchShortcut = identifier
+        if enabled {
+            _ = systemDockSwitchHotKeyMonitor?.start(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers)
+        } else {
+            systemDockSwitchHotKeyMonitor?.stop()
+        }
+    }
+
     private func refresh() {
         synchronizeFullscreenVisibility()
         synchronizeMinimizeShortcut()
         synchronizeLayoutSwitchShortcut()
+        synchronizeSystemDockSwitchShortcut()
         // Avoid a full AX scan competing with the brief window animation.
         if windowService.isAnimatingWindowAvoidance { return }
         if recentAppPopoverState.isPresented || favoriteFolderPopoverState.isPresented { return }
@@ -832,48 +581,53 @@ final class TaskbarPanelController {
             excludingPID: ProcessInfo.processInfo.processIdentifier,
             showHiddenApps: settings.showHiddenApps,
             taskbarHiddenPIDs: taskbarHiddenPIDs,
-            blacklistedAppKeys: settings.blacklistedAppKeys,
-            blockedWindowRules: settings.blockedWindowRules,
+            blacklistedAppKeys: [],
+            blockedWindowRules: [],
             finderTabsAsWindows: settings.finderTabsAsWindows
         )
-        // Some apps omit a minimized window from AXWindows. A closed WeChat
-        // window must not be kept as a minimized task merely because the app
-        // process remains running.
+        // Some apps omit a minimized or Cmd+H-hidden window from AXWindows.
+        // A closed WeChat window must not be kept as a minimized task merely
+        // because the app process remains running (when not hidden via Cmd+H).
         let refreshedIDs = Set(refreshedWindows.map(\.id))
-        let refreshedWeChatPIDs = Set(refreshedWindows.filter {
-            $0.bundleIdentifier == "com.tencent.xinWeChat"
-        }.map(\.pid))
+        let refreshedRealPIDs = Set(refreshedWindows.filter { !$0.id.hasSuffix("-hidden-app") }.map(\.pid))
         let retainedWindows = windows.filter {
-            // Finder publishes its minimized windows in AXWindows, but may stop
-            // publishing their old tab elements. Retaining those stale rows adds
-            // a second copy beside the current minimized window.
-            guard $0.bundleIdentifier != "com.apple.finder",
+            guard !$0.id.hasSuffix("-hidden-app"),
                   !refreshedIDs.contains($0.id),
                   let app = NSRunningApplication(processIdentifier: $0.pid) else { return false }
-            // A past minimize click is not evidence that a window still exists:
-            // it may have been restored externally and then closed with Command-W.
-            if $0.bundleIdentifier == "com.tencent.xinWeChat" {
-                return !refreshedWeChatPIDs.contains($0.pid) && windowService.isMinimized($0)
+            let keepWhileAppHidden = (settings.showHiddenApps || taskbarHiddenPIDs.contains($0.pid))
+                && app.isHidden
+                && !refreshedRealPIDs.contains($0.pid)
+            // Finder publishes its minimized windows in AXWindows, but may stop
+            // publishing their old tab elements. Only retain Finder windows if
+            // Finder itself is hidden and stopped exposing real AXWindows.
+            if $0.bundleIdentifier == "com.apple.finder" {
+                return keepWhileAppHidden
             }
-            return (taskbarHiddenPIDs.contains($0.pid) && app.isHidden) ||
-                windowService.isMinimized($0)
+            if $0.bundleIdentifier == "com.tencent.xinWeChat" {
+                return keepWhileAppHidden || (!refreshedRealPIDs.contains($0.pid) && windowService.isMinimized($0))
+            }
+            return keepWhileAppHidden || windowService.isMinimized($0)
         }.map { window in
+            let minimized = taskbarHiddenPIDs.contains(window.pid) || windowService.isMinimized(window)
             return WindowModel(
                 id: window.id, nativeWindowID: window.nativeWindowID, pid: window.pid,
                 bundleIdentifier: window.bundleIdentifier, applicationName: window.applicationName,
                 applicationIcon: window.applicationIcon, rawTitle: window.rawTitle, title: window.title,
                 accessibilityRole: window.accessibilityRole, accessibilitySubrole: window.accessibilitySubrole,
-                isMinimized: true, isFocused: false,
+                isMinimized: minimized, isFocused: false,
                 isMain: window.isMain,
                 axWindow: window.axWindow, finderTab: window.finderTab, isTrashWindow: window.isTrashWindow
             )
         }
-        let updatedWindows = refreshedWindows + retainedWindows
+        let retainedPIDs = Set(retainedWindows.map(\.pid))
+        let filteredRefreshedWindows = refreshedWindows.filter {
+            !($0.id.hasSuffix("-hidden-app") && retainedPIDs.contains($0.pid))
+        }
+        let updatedWindows = filteredRefreshedWindows + retainedWindows
         updateDelayedTaskItems(updatedWindows)
         windows = updatedWindows
         observeWindowLifecycles(windows)
         synchronizeBulkVisibilityState()
-        updateRecentWindowFocus()
         refreshRecentApplications()
         refreshFavoriteBadgesIfNeeded()
         if settings.layoutMode.isTaskbar { trashStatus.refresh() }
@@ -900,19 +654,9 @@ final class TaskbarPanelController {
     private func synchronizePanelVisibility() {
         guard !isHiddenInDock, !isSuppressedForFullscreen, hasLicenseAccess else {
             panel?.orderOut(nil)
-            dockFinderPanel?.orderOut(nil)
             return
         }
-        if settings.layoutMode != .dockCompanion || settings.dockCompanionShowsBottomBar || !otherWindows.isEmpty {
-            if panel?.isVisible != true { panel?.orderFrontRegardless() }
-        } else {
-            panel?.orderOut(nil)
-        }
-        if settings.layoutMode == .dockCompanion, !finderWindows.isEmpty {
-            if dockFinderPanel?.isVisible != true { dockFinderPanel?.orderFrontRegardless() }
-        } else {
-            dockFinderPanel?.orderOut(nil)
-        }
+        if panel?.isVisible != true { panel?.orderFrontRegardless() }
     }
 
     private func requestPermission() { permissionService.requestAccess(); refresh() }
@@ -987,7 +731,6 @@ final class TaskbarPanelController {
             setOptionShortcutsVisible(false)
             return
         }
-        let isCompanion = settings.layoutMode == .dockCompanion
         let isMinimal = settings.layoutMode == .minimal
         let windowCount: Int
         let favoriteCount: Int
@@ -999,12 +742,12 @@ final class TaskbarPanelController {
             )
         } else {
             windowCount = min(
-                isCompanion ? fusionShortcutWindows(for: otherWindows).count : taskbarWindows.count,
-                isCompanion ? 5 : OptionWindowHotKeyMonitor.windowShortcutLabels.count
+                taskbarWindows.count,
+                OptionWindowHotKeyMonitor.windowShortcutLabels.count
             )
             favoriteCount = min(
-                isCompanion ? fusionShortcutWindows(for: finderWindows).count : settings.displayedFavoriteApps.count,
-                isCompanion ? 8 : OptionWindowHotKeyMonitor.favoriteShortcutLabels.count
+                settings.displayedFavoriteApps.count,
+                OptionWindowHotKeyMonitor.favoriteShortcutLabels.count
             )
         }
         guard windowCount != registeredWindowCount
@@ -1033,9 +776,7 @@ final class TaskbarPanelController {
     private func openShortcutWindow(_ index: Int) {
         guard !isHiddenInDock,
               registeredOptionShortcuts.windows.contains(index) else { return }
-        let ordered = settings.layoutMode == .dockCompanion
-            ? fusionShortcutWindows(for: otherWindows)
-            : settings.orderedWindows(taskbarWindows)
+        let ordered = settings.orderedWindows(taskbarWindows)
         guard ordered.indices.contains(index - 1) else { return }
         performTrialAction { select(ordered[index - 1]) }
     }
@@ -1044,12 +785,6 @@ final class TaskbarPanelController {
         guard !isHiddenInDock,
               registeredOptionShortcuts.favorites.contains(index),
               index > 0 else { return }
-        if settings.layoutMode == .dockCompanion {
-            let ordered = fusionShortcutWindows(for: finderWindows)
-            guard ordered.indices.contains(index - 1) else { return }
-            performTrialAction { select(ordered[index - 1]) }
-            return
-        }
         if settings.layoutMode == .minimal {
             let targets = settings.minimalShortcutTargets(windows: taskbarWindows)
             guard targets.indices.contains(index - 1) else { return }
@@ -1221,6 +956,17 @@ final class TaskbarPanelController {
             guard let bundlePath = favorite.bundlePath else { return false }
             return app.bundleURL?.path == bundlePath
         }
+        let appWindows = taskbarWindows.filter { $0.appKey == favorite.id }
+        if let target = appWindows.first(where: \.isFocused)
+            ?? appWindows.first(where: { !$0.isMinimized })
+            ?? appWindows.first,
+           windowService.toggle(target) {
+            if let runningApp, let recent = recentApp(for: runningApp) {
+                settings.recordRecentApp(recent)
+            }
+            refreshAfterWindowAction()
+            return
+        }
         if let runningApp {
             if windowService.reopenApplication(runningApp), let recent = recentApp(for: runningApp) {
                 settings.recordRecentApp(recent)
@@ -1316,13 +1062,35 @@ final class TaskbarPanelController {
     private func pollDockFavorites(force: Bool = false) {
         guard settings.dockFavoritesSyncEnabled else {
             lastDockFavoritesSnapshot = nil
+            lastDockPlistModified = nil
+            lastDockRunningSignature = nil
             settings.replaceDockTransientApps([])
             return
         }
         if pendingDockFavoritesPush != nil && !force { return }
         let now = Date()
         guard force || now.timeIntervalSince(lastDockFavoritesPollAt) >= 2 else { return }
+        let dockPlistURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Preferences/com.apple.dock.plist")
+        let plistMTime = (try? dockPlistURL.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate
+        var hasher = Hasher()
+        for app in NSWorkspace.shared.runningApplications
+            where app.activationPolicy == .regular && !app.isTerminated {
+            hasher.combine(app.processIdentifier)
+        }
+        let runningSig = hasher.finalize()
+        if !force,
+           lastDockFavoritesSnapshot != nil,
+           plistMTime != nil,
+           plistMTime == lastDockPlistModified,
+           runningSig == lastDockRunningSignature,
+           now.timeIntervalSince(lastDockFavoritesPollAt) < 12 {
+            return
+        }
         lastDockFavoritesPollAt = now
+        lastDockPlistModified = plistMTime
+        lastDockRunningSignature = runningSig
         do {
             let snapshot = try dockFavoritesSync.read()
             let transientApps = dockFavoritesSync.visibleUnpinnedApps(pinnedApps: snapshot.apps)
@@ -1373,18 +1141,11 @@ final class TaskbarPanelController {
     }
 
     private func redrawPanels() {
-        let primaryWindows = settings.layoutMode == .dockCompanion ? otherWindows : taskbarWindows
         hostingView?.rootView = makeTaskbarView(
-            windows: primaryWindows,
-            showsFavorites: settings.layoutMode != .dockCompanion,
+            windows: taskbarWindows,
+            showsFavorites: true,
             showsControls: true,
-            showsEmptyState: settings.layoutMode != .dockCompanion
-        )
-        dockFinderHostingView?.rootView = makeTaskbarView(
-            windows: finderWindows,
-            showsFavorites: false,
-            showsControls: false,
-            showsEmptyState: false
+            showsEmptyState: true
         )
     }
 
@@ -1450,15 +1211,11 @@ final class TaskbarPanelController {
         windowService.clearWindowSpaceReservations(restore: true, windows: windows)
         NSApp.setActivationPolicy(.regular)
         panel?.orderOut(nil)
-        dockFinderPanel?.orderOut(nil)
     }
 
     private func synchronizeSystemDockVisibility() {
         let reserve = usesNativeDockReservation
-        if settings.layoutMode.isTaskbar {
-            panel?.level = taskbarPanelLevel
-            dockFinderPanel?.level = taskbarPanelLevel
-        }
+        panel?.level = taskbarPanelLevel
         if reserve && !nativeReservationWasActive {
             windowService.clearWindowSpaceReservations(restore: true, windows: windows)
         }
@@ -1493,7 +1250,6 @@ final class TaskbarPanelController {
             windowService.clearWindowSpaceReservations(restore: true, windows: windows)
             lastReservationContext = nil
             panel?.orderOut(nil)
-            dockFinderPanel?.orderOut(nil)
         }
         synchronizeSystemDockVisibility()
         lastRenderedWindowSignature = ""
@@ -1517,36 +1273,8 @@ final class TaskbarPanelController {
         let pendingState = delayedTaskFirstSeen.keys.sorted().joined(separator: ",")
         let recentState = recentApplications.map(\.id).joined(separator: "\u{1F}")
         let runningState = runningApplicationIDs.sorted().joined(separator: "\u{1F}")
-        let fusionState = settings.layoutMode == .dockCompanion
-            ? dockCompanionWindows.map(\.id).joined(separator: "\u{1F}") : ""
         let minimalWidth = settings.layoutMode == .minimal ? minimalTaskbarWidth() : 0
-        return "\(isTrusted)|\(settings.layoutMode.rawValue)|\(bulkVisibility.canRestore)|\(windowState)|\(recentState)|\(runningState)|\(fusionState)|\(minimalWidth)|\(minimalCanvasWidth ?? 0)|\(pendingState)"
-    }
-
-    private func updateRecentWindowFocus() {
-        let now = Date()
-        let liveIDs = Set(windows.map(\.id))
-        recentWindowFocusDates = recentWindowFocusDates.filter {
-            liveIDs.contains($0.key) && now.timeIntervalSince($0.value) <= FusionDisplayPolicy.recentLifetime
-        }
-        let focusedID = windows.first(where: \.isFocused)?.id
-        if let focusedID {
-            recentWindowFocusDates[focusedID] = now
-        }
-    }
-
-    private func fusionShortcutWindows(for displayedWindows: [WindowModel]) -> [WindowModel] {
-        let ordered = settings.orderedWindows(displayedWindows)
-        let grouped = Dictionary(grouping: ordered, by: \.appKey)
-        var seen = Set<String>()
-        return ordered.compactMap { window in
-            guard let group = grouped[window.appKey] else { return nil }
-            if group.count >= settings.dockCompanionCollapseThreshold {
-                guard seen.insert(window.appKey).inserted else { return nil }
-                return group.first(where: \.isFocused) ?? group[0]
-            }
-            return window
-        }
+        return "\(isTrusted)|\(settings.layoutMode.rawValue)|\(bulkVisibility.canRestore)|\(windowState)|\(recentState)|\(runningState)|\(minimalWidth)|\(minimalCanvasWidth ?? 0)|\(pendingState)"
     }
 
     private func appKey(for application: NSRunningApplication) -> String? {
@@ -1563,7 +1291,6 @@ final class TaskbarPanelController {
         guard application.activationPolicy == .regular,
               let id = appKey(for: application),
               let name = application.localizedName else { return nil }
-        guard !settings.blacklistedAppKeys.contains(id) else { return nil }
         return FavoriteApp(
             id: id,
             bundleIdentifier: application.bundleIdentifier,
@@ -1663,14 +1390,36 @@ final class TaskbarPanelController {
            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty {
             return
         }
+        let hasActiveSafariDownload = safariDownloads.contains { !$0.download.isComplete }
+        let prevModified = lastSafariPlistModified
+        let prevSize = lastSafariPlistSize
+        let prevParseAt = lastSafariFullParseAt
+        let now = Date()
         safariPollInFlight = true
         let generation = progressPollGeneration
         safariPollQueue.async { [weak self] in
-            let downloads = SafariDownloadStore().tasks()
+            let store = SafariDownloadStore()
+            let values = try? store.plistURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let modDate = values?.contentModificationDate
+            let fileSize = values?.fileSize
+            if !hasActiveSafariDownload,
+               modDate == prevModified,
+               fileSize == prevSize,
+               now.timeIntervalSince(prevParseAt) < 30 {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.progressPollGeneration == generation else { return }
+                    self.safariPollInFlight = false
+                }
+                return
+            }
+            let downloads = store.tasks(now: now)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 guard self.progressPollGeneration == generation else { return }
                 self.safariPollInFlight = false
+                self.lastSafariPlistModified = modDate
+                self.lastSafariPlistSize = fileSize
+                self.lastSafariFullParseAt = now
                 guard self.settings.layoutMode.isTaskbar, !self.isHiddenInDock else { return }
                 self.safariDownloads = downloads
                 self.updateDownloads()
@@ -1717,8 +1466,8 @@ final class TaskbarPanelController {
             excludingPID: ProcessInfo.processInfo.processIdentifier,
             showHiddenApps: settings.showHiddenApps,
             taskbarHiddenPIDs: taskbarHiddenPIDs,
-            blacklistedAppKeys: settings.blacklistedAppKeys,
-            blockedWindowRules: settings.blockedWindowRules,
+            blacklistedAppKeys: [],
+            blockedWindowRules: [],
             finderTabsAsWindows: settings.finderTabsAsWindows
         )
         checkWindowAvoidance(scannedWindows: latestWindows, manual: true)
@@ -1741,40 +1490,32 @@ final class TaskbarPanelController {
         let bar = CGRect(x: panel.frame.minX + inset, y: panel.frame.minY + 4,
             width: max(0, panel.frame.width - 2 * inset), height: settings.taskbarHeight)
         let candidates = scannedWindows ?? windows
-        appearance.update(overlaps: windowService.hasVisibleOverlap(candidates, panelFrame: bar,
-            desktopTop: desktopTop), delay: StandardLayoutAvoidanceSettings.itemDarkeningDelay)
-        guard (manual || (!usesNativeDockReservation && StandardLayoutAvoidanceSettings.isEnabled)),
-              !windowService.isAnimatingWindowAvoidance else { return }
-        guard manual || ((reorderRefreshPauseUntil.map({ $0 <= Date() }) ?? true)
-            && (settingsRefreshPauseUntil.map({ $0 <= Date() }) ?? true)) else { return }
-        windowService.adjustStandardLayoutsOnce(candidates, panelFrame: bar,
-            screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
-            desktopTop: desktopTop, manual: manual)
+        let now = Date()
+        let shouldAdjust = (manual || (!usesNativeDockReservation && StandardLayoutAvoidanceSettings.isEnabled))
+            && !windowService.isAnimatingWindowAvoidance
+            && (manual || ((reorderRefreshPauseUntil.map({ $0 <= now }) ?? true)
+                && (settingsRefreshPauseUntil.map({ $0 <= now }) ?? true)))
+        let overlaps = windowService.evaluateOverlapAndAdjust(
+            candidates,
+            panelFrame: bar,
+            screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame,
+            desktopTop: desktopTop,
+            shouldAdjust: shouldAdjust,
+            manual: manual
+        )
+        appearance.update(overlaps: overlaps, delay: StandardLayoutAvoidanceSettings.itemDarkeningDelay)
     }
 
     private func updateWindowSpaceReservations(force: Bool) {
         guard let panel,
               let screen = panel.screen ?? NSScreen.screens.first else { return }
-        let reservationPanelFrame: CGRect
-        if settings.layoutMode == .dockCompanion,
-           let finderPanel = dockFinderPanel,
-           finderPanel.isVisible {
-            let minX = min(panel.frame.minX, finderPanel.frame.minX)
-            let maxX = max(panel.frame.maxX, finderPanel.frame.maxX)
-            reservationPanelFrame = CGRect(
-                x: minX,
-                y: min(panel.frame.minY, finderPanel.frame.minY),
-                width: maxX - minX,
-                height: settings.dockCompanionHeight
-            )
-        } else {
-            reservationPanelFrame = CGRect(
-                x: panel.frame.minX,
-                y: panel.frame.minY,
-                width: panel.frame.width,
-                height: settings.layoutMode == .dockCompanion ? settings.dockCompanionHeight : settings.taskbarHeight + 4
-            )
-        }
+        let reservationPanelFrame = CGRect(
+            x: panel.frame.minX,
+            y: panel.frame.minY,
+            width: panel.frame.width,
+            height: settings.taskbarHeight + 4
+        )
         let context = ReservationContext(
             panelFrame: reservationPanelFrame,
             screenFrame: screen.frame,

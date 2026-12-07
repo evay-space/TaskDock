@@ -58,10 +58,11 @@ enum WindowFilterRules {
         title: String,
         subrole: String?,
         isMinimized: Bool,
+        isAppHidden: Bool = false,
         isModal: Bool,
         wasKnownDocument: Bool = false
     ) -> Bool {
-        if wasKnownDocument && isMinimized && !isModal && !shouldIgnoreWindow(subrole: subrole) {
+        if wasKnownDocument && (isMinimized || isAppHidden) && !isModal && !shouldIgnoreWindow(subrole: subrole) {
             return true
         }
         return bundleIdentifier.map { appsWithMinimizedDialogWindows.contains($0) } == true &&

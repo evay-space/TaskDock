@@ -11,6 +11,81 @@ enum DeveloperDebugSettings {
     static let virtualIconExitFalloffKey = "virtualIconExitFalloffV1"
     static let virtualIconEnterWidthKey = "virtualIconEnterWidthV1"
     static let virtualIconEnterFalloffKey = "virtualIconEnterFalloffV1"
+    static let focusIndicatorEffectKey = "focusIndicatorEffectV1"
+    static let minimalTaskCapsuleEnabledKey = "minimalTaskCapsuleEnabledV1"
+}
+
+enum FocusIndicatorEffect: String, CaseIterable, Identifiable {
+    case plain
+    case dropShadow
+    case ambientGlow
+    case liquidGlass
+    case softGradient
+    case mutedBlue
+
+    var id: String { rawValue }
+
+    static let didChangeNotification = Notification.Name("TaskDockFocusIndicatorEffectDidChange")
+
+    static var current: FocusIndicatorEffect {
+        let raw = UserDefaults.standard.string(forKey: DeveloperDebugSettings.focusIndicatorEffectKey) ?? ""
+        return FocusIndicatorEffect(rawValue: raw) ?? .mutedBlue
+    }
+
+    var title: String {
+        switch self {
+        case .plain: return "默认纯色（无特效）"
+        case .dropShadow: return "方案 1：极细暗底投影"
+        case .ambientGlow: return "方案 2：柔光指示灯"
+        case .liquidGlass: return "方案 3：液态玻璃高光胶囊"
+        case .softGradient: return "方案 4：竖向柔渐变胶囊"
+        case .mutedBlue: return "方案 5：低饱和沉稳蓝"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .plain: return "原生系统强调色（仅极轻微柔化），无投影与高光。"
+        case .dropShadow: return "系统强调蓝 + 极轻暗色投影，蓝色或亮色壁纸下轮廓依然利落。"
+        case .ambientGlow: return "系统强调蓝 + 同色系极柔外发光，深色玻璃上通透有焦点感。"
+        case .liquidGlass: return "蓝条内带 0.55 pt 柔白高光边 + 轻暗投影，与玻璃底栏材质呼应。"
+        case .softGradient: return "上亮天蓝 → 下沉稳蓝的柔和渐变 + 轻暗投影，原生立体体积感。"
+        case .mutedBlue: return "保持系统强调色相，单独降低 HSB 饱和度（不泛白），沉稳耐看不刺眼。"
+        }
+    }
+}
+
+struct FocusIndicatorEffectDebugSettingsView: View {
+    @AppStorage(DeveloperDebugSettings.focusIndicatorEffectKey)
+    private var effectRaw = FocusIndicatorEffect.mutedBlue.rawValue
+
+    private var selected: Binding<FocusIndicatorEffect> {
+        Binding(
+            get: { FocusIndicatorEffect(rawValue: effectRaw) ?? .mutedBlue },
+            set: { next in
+                effectRaw = next.rawValue
+                NotificationCenter.default.post(name: FocusIndicatorEffect.didChangeNotification, object: nil)
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("实时切换 Dock 模式与 Win10 模式中图标底部「焦点蓝条」的质感特效，点击即刻生效。")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("焦点蓝条特效", selection: selected) {
+                ForEach(FocusIndicatorEffect.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+            Text(selected.wrappedValue.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+        }
+    }
 }
 
 struct VirtualIconDebugSettingsView: View {
@@ -240,21 +315,31 @@ struct ExperimentalTaskbarGlassSettingsView: View {
                 set: { clarity = TaskbarExperimentalGlass.normalizedClarity($0) })
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("通透度")
-                Text("磨砂").font(.caption).foregroundStyle(.secondary)
-                ReleaseTunedSlider(value: sliderValue, in: 0...1, defaultValue: ReleaseTunedSlider.preset(TaskbarExperimentalGlass.clarityKey, fallback: 1))
-                    .accessibilityLabel("任务栏玻璃通透度")
-                Text("通透").font(.caption).foregroundStyle(.secondary)
-                Text("\(Int((sliderValue.wrappedValue * 100).rounded()))%")
-                    .monospacedDigit().frame(width: 44, alignment: .trailing)
+                Text("玻璃通透度")
+                Spacer()
+                Text(TaskbarExperimentalGlass.isSupported
+                     ? "\(Int((sliderValue.wrappedValue * 100).rounded()))%"
+                     : "系统暂不支持")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
             }
+            ReleaseTunedSlider(
+                value: sliderValue,
+                in: 0...1,
+                defaultValue: ReleaseTunedSlider.preset(TaskbarExperimentalGlass.clarityKey, fallback: 1)
+            )
+            .accessibilityLabel("任务栏玻璃通透度")
             .disabled(!TaskbarExperimentalGlass.isSupported)
-            Text(TaskbarExperimentalGlass.isSupported
-                 ? "拖动调整任务栏的磨砂与通透程度，即时生效并自动保存，不受系统液态玻璃设置影响。文字和图标保持清晰。"
-                 : "此系统版本暂不支持通透度调整，使用兼容玻璃效果。")
-                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text("磨砂")
+                Spacer()
+                Text("通透")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

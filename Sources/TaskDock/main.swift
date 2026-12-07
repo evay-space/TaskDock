@@ -11,22 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var updateWindowController: UpdateProgressWindowController?
     private var updateReminderWindowController: UpdateReminderWindowController?
     private let majorMinorReminderKey = "taskdock.lastMajorMinorUpdateReminder"
-    private let finderFileHotkeys = FinderCutHotkey()
-    private var pendingFileURL: URL?
-
-    func applicationWillFinishLaunching(_ notification: Notification) {
-        NSAppleEventManager.shared().setEventHandler(
-            self, andSelector: #selector(openFileURL(_:withReplyEvent:)),
-            forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL)
-        )
-    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        FileTypeSettings.migrateLegacyIfNeeded()
-        finderFileHotkeys.start()
-        NotificationCenter.default.addObserver(self, selector: #selector(testFinderCut),
-                                               name: .taskDockTestFinderCut, object: nil)
         configureApplicationMenu()
         Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -54,63 +41,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if ProcessInfo.processInfo.arguments.contains("--show-license") {
             openLicense()
         }
-        if let pendingFileURL {
-            self.pendingFileURL = nil
-            handleFileURL(pendingFileURL)
-        }
-    }
-
-    @objc private func openFileURL(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
-        guard let raw = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
-              let url = URL(string: raw), url.scheme == "taskdockfile" else { return }
-        guard panelController != nil else { pendingFileURL = url; return }
-        handleFileURL(url)
-    }
-
-    private func handleFileURL(_ url: URL) {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
-        if components.host == "settings" {
-            guard FileTypeSettings.isEntryVisible else { return }
-            panelController?.presentSettings()
-            NotificationCenter.default.post(name: .taskDockOpenFileSettings, object: nil)
-            return
-        }
-        guard FileTypeSettings.isEnabled,
-              let folderPath = components.queryItems?.first(where: { $0.name == "folder" })?.value else { return }
-        let folder = URL(fileURLWithPath: folderPath, isDirectory: true)
-        do {
-            let result: [URL]
-            switch components.host {
-            case "create":
-                guard let id = components.queryItems?.first(where: { $0.name == "kind" })?.value,
-                      let entry = FileTypeSettings.load().first(where: { $0.id == id && $0.enabled }) else { return }
-                result = [try FileCreator.create(entry, in: folder)]
-            case "move":
-                result = try ClipboardCutter.move(to: folder)
-            default:
-                return
-            }
-            NSWorkspace.shared.activateFileViewerSelecting(result)
-        } catch {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = components.host == "move" ? "无法粘贴并移动" : "无法新建文件"
-            alert.informativeText = error.localizedDescription
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-        }
-    }
-
-    @objc private func testFinderCut() {
-        guard FileTypeSettings.isEnabled else { return }
-        let status = finderFileHotkeys.testFinderSelection()
-        let alert = NSAlert()
-        alert.messageText = status.hasPrefix("items ") ? "剪切快捷键已就绪" : "剪切快捷键需要检查"
-        alert.informativeText = status.hasPrefix("items ")
-            ? "Finder 选中的文件已标记为剪切。到目标文件夹按 ⌘V，或右键选择“粘贴并移动”。"
-            : "请先在 Finder 选中测试文件，并允许 TaskDock 控制 Finder。诊断：\(status)"
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -181,13 +111,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let canRestore = panelController?.canRestoreHiddenApplications == true
         let minimizeShortcut = MinimizeShortcutSettings.current()
-        let minimizeShortcutEnabled = UserDefaults.standard.object(forKey: "taskdock.optionDEnabledV1") as? Bool ?? true
+        let minimizeShortcutEnabled = MinimizeShortcutSettings.isEnabled()
         let minimizeItem = NSMenuItem(
             title: canRestore ? "恢复刚才的窗口" : "最小化所有窗口",
             action: #selector(toggleAllApplications),
             keyEquivalent: minimizeShortcutEnabled ? minimizeShortcut.character : ""
         )
-        minimizeItem.keyEquivalentModifierMask = MinimizeShortcutSettings.menuModifiers(minimizeShortcut.modifiers)
+        if minimizeShortcutEnabled {
+            minimizeItem.keyEquivalentModifierMask = MinimizeShortcutSettings.menuModifiers(minimizeShortcut.modifiers)
+        }
         minimizeItem.image = NSImage(
             systemSymbolName: canRestore ? "rectangle.stack" : "minus.rectangle",
             accessibilityDescription: nil
@@ -239,14 +171,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let isHidden = panelController?.isTaskDockHidden == true
         let visibilityTitle = isHidden ? "切换到 TaskDock" : "切换到系统 Dock"
+        let dockSwitchEnabled = SystemDockSwitchShortcutSettings.isEnabled()
+        let dockSwitchShortcut = SystemDockSwitchShortcutSettings.current()
         let visibilityItem = NSMenuItem(
             title: visibilityTitle,
             action: isHidden ? #selector(showTaskDock) : #selector(hideTaskDock),
-            keyEquivalent: ""
+            keyEquivalent: dockSwitchEnabled ? dockSwitchShortcut.character : ""
         )
-        let modifier = panelController?.toggleModifierLabel ?? "⌥"
-        visibilityItem.toolTip = "双击 \(modifier)"
-        visibilityItem.setAccessibilityLabel("\(visibilityTitle)，双击 \(modifier)")
+        if dockSwitchEnabled {
+            visibilityItem.keyEquivalentModifierMask = MinimizeShortcutSettings.menuModifiers(dockSwitchShortcut.modifiers)
+            let label = MinimizeShortcutSettings.label(modifiers: dockSwitchShortcut.modifiers, character: dockSwitchShortcut.character)
+            visibilityItem.toolTip = label
+            visibilityItem.setAccessibilityLabel("\(visibilityTitle)，\(label)")
+        } else {
+            visibilityItem.setAccessibilityLabel(visibilityTitle)
+        }
         visibilityItem.image = NSImage(
             systemSymbolName: isHidden ? "eye" : "eye.slash",
             accessibilityDescription: nil
@@ -323,11 +262,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quitTaskDock() {
         NSApp.terminate(nil)
     }
-}
-
-extension Notification.Name {
-    static let taskDockOpenFileSettings = Notification.Name("TaskDockOpenFileSettings")
-    static let taskDockTestFinderCut = Notification.Name("TaskDockTestFinderCut")
 }
 
 TaskbarExperimentalGlass.installPreferenceIsolation()

@@ -8,9 +8,9 @@ final class RecentAppPopoverState: ObservableObject {
     @Published var runningApplicationIDs: Set<String> = []
     @Published var clickRequest = 0
     @Published var externalHovered = false
-    @Published var anchorOffset: CGSize = .zero
-    @Published var anchorSize: CGSize = .zero
-
+    @Published var searchFocusRequest: UUID?
+    var anchorOffset: CGSize = .zero
+    var anchorSize: CGSize = .zero
 }
 
 let favoriteShelfSeparatorColor = NSColor(calibratedWhite: 0.82, alpha: 0.55)
@@ -18,7 +18,7 @@ let favoriteShelfSeparatorColor = NSColor(calibratedWhite: 0.82, alpha: 0.55)
 let favoriteShelfBadgeColor = NSColor.systemRed
 
 func favoriteRunningIndicatorColor(isDark: Bool) -> NSColor {
-    NSColor(calibratedWhite: isDark ? 0.88 : 0.12, alpha: 0.9)
+    NSColor(calibratedWhite: isDark ? 0.98 : 0.08, alpha: isDark ? 0.96 : 0.92)
 }
 
 private func favoritePressTint(_ pressed: Bool) -> Color {
@@ -26,7 +26,7 @@ private func favoritePressTint(_ pressed: Bool) -> Color {
 }
 
 enum MinimalTaskbarSizing {
-    static let widthAnimationDuration: TimeInterval = 0.26
+    static let widthAnimationDuration: TimeInterval = 0.11
     static let contentInset: CGFloat = 6
     static let edgeInset: CGFloat = 8
     static let itemSpacing: CGFloat = 2
@@ -151,13 +151,15 @@ struct TaskbarView: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(TaskbarBlackBackgroundSettings.transparencyKey) private var blackBackgroundTransparency = 1.0
-    @AppStorage("taskdock.magnificationPushesTasksV1") private var magnificationPushesTasks = false
-    @AppStorage(RecentAppHoverBehavior.settingsKey) private var recentAppHoverBehavior = RecentAppHoverBehavior.nameBubble.rawValue
+    private let magnificationPushesTasks = true
+    private let recentAppHoverBehavior = RecentAppHoverBehavior.nameBubble.rawValue
     @AppStorage(DeveloperDebugSettings.virtualIconEnabledKey) private var virtualIconEnabled = true
     @AppStorage(DeveloperDebugSettings.virtualIconExitWidthKey) private var virtualIconExitWidth = 40.0
     @AppStorage(DeveloperDebugSettings.virtualIconExitFalloffKey) private var virtualIconExitFalloff = 2.0
     @AppStorage(DeveloperDebugSettings.virtualIconEnterWidthKey) private var virtualIconEnterWidth = 0.0
     @AppStorage(DeveloperDebugSettings.virtualIconEnterFalloffKey) private var virtualIconEnterFalloff = 2.0
+    @AppStorage(DeveloperDebugSettings.focusIndicatorEffectKey) private var focusIndicatorEffectRaw = FocusIndicatorEffect.mutedBlue.rawValue
+    @AppStorage(DeveloperDebugSettings.minimalTaskCapsuleEnabledKey) private var minimalTaskCapsuleEnabled = true
     @AppStorage(FavoriteMagnificationLayout.iconGapKey) private var developerIconGap = Double(FavoriteMagnificationLayout.defaultIconGap)
     let windows: [WindowModel]
     let trashWindow: WindowModel?
@@ -261,7 +263,7 @@ struct TaskbarView: View {
             title: window.rawTitle,
             finderPID: window.bundleIdentifier == "com.apple.finder" ? window.pid : nil,
             selectsWindow: !window.isFocused)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { onSelect(window) }
+        onSelect(window)
     }
 
     private var reducesTaskbarMotion: Bool {
@@ -273,11 +275,7 @@ struct TaskbarView: View {
     }
 
     private func isCollapsed(_ group: AppWindowGroup, autoCollapsed: Set<String> = []) -> Bool {
-        if settings.layoutMode == .dockCompanion {
-            return group.windows.count >= settings.dockCompanionCollapseThreshold
-        }
-        return settings.layoutMode.isTaskbar
-            && (autoCollapsed.contains(group.id) || baseTaskbarCollapse(group))
+        autoCollapsed.contains(group.id) || baseTaskbarCollapse(group)
     }
 
     private func baseTaskbarCollapse(_ group: AppWindowGroup) -> Bool {
@@ -285,8 +283,21 @@ struct TaskbarView: View {
             || (settings.taskbarCollapseSameAppWindows && group.windows.count >= 3)
     }
 
+    private func showsAsTaskCapsulesInMinimalMode(_ group: AppWindowGroup) -> Bool {
+        if group.windows.count > 1 { return true }
+        return group.windows.contains {
+            ($0.bundleIdentifier == "com.apple.finder" && !$0.isTrashWindow)
+                || UURemoteWindowPolicy.isConnectedDeviceWindow(
+                    bundleIdentifier: $0.bundleIdentifier,
+                    title: $0.title,
+                    applicationName: $0.applicationName
+                )
+        }
+    }
+
     var body: some View {
         taskbarView
+            .dockMenuFocusAppearance()
             .task(id: windows.contains { $0.bundleIdentifier == EdgeProfileAvatarCatalog.bundleIdentifier }) {
                 guard windows.contains(where: { $0.bundleIdentifier == EdgeProfileAvatarCatalog.bundleIdentifier })
                 else { return }
@@ -313,6 +324,9 @@ struct TaskbarView: View {
                              hoverMotion: @escaping (String) -> MinimalIconMotion = { _ in MinimalIconMotion() },
                              shortcutLabels: [String: String]? = nil) -> some View {
                                 let itemWidth = itemWidths[group.windows[0].id] ?? 0
+                                let hidesTaskCapsule = minimalMode && !minimalTaskCapsuleEnabled
+                                let expandedRowHeight = (settings.layoutMode.isTaskbar || hidesTaskCapsule)
+                                    ? taskbarBaseHeight : taskbarItemHeight
                                 HStack(spacing: taskbarItemSpacing) {
                                     if isCollapsed(group, autoCollapsed: autoCollapsed) {
                                         let motion = hoverMotion(group.windows[0].id)
@@ -331,6 +345,7 @@ struct TaskbarView: View {
                                             contentScale: taskbarContentScale,
                                             taskbarFontSize: settings.taskbarItemFontSize,
                                             iconOnly: settings.singleIconAppIDs.contains(group.id) && settings.layoutMode.isTaskbar,
+                                            hidesCapsule: hidesTaskCapsule,
                                             distinctStates: minimalDistinctItems,
                                             nonSelectedItemTransparency: settings.transparency(in: .taskbar),
                                             progress: group.windows.compactMap { windowProgress.values[$0.nativeWindowID] }.max(),
@@ -369,7 +384,8 @@ struct TaskbarView: View {
                                                 itemHeight: taskbarItemHeight,
                                                 contentScale: taskbarContentScale,
                                                 taskbarFontSize: settings.taskbarItemFontSize,
-                                                    distinctStates: minimalDistinctItems,
+                                                distinctStates: minimalDistinctItems,
+                                                hidesCapsule: hidesTaskCapsule,
                                                 progress: windowProgress.values[window.nativeWindowID],
                                                 visualLift: taskbarVisualLift,
                                                 taskbarBaseHeight: taskbarBaseHeight,
@@ -379,14 +395,12 @@ struct TaskbarView: View {
                                             )
                                             .scaleEffect(x: 1, y: motion.scale)
                                             .offset(y: -motion.lift)
-                                            .frame(height: settings.layoutMode.isTaskbar
-                                                ? taskbarBaseHeight : taskbarItemHeight)
+                                            .frame(height: expandedRowHeight)
                                             .background(Color.black.opacity(settings.layoutMode.isTaskbar ? 0.001 : 0))
                                             .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
-                                        .frame(width: itemWidth, height: settings.layoutMode.isTaskbar
-                                            ? taskbarBaseHeight : taskbarItemHeight)
+                                        .frame(width: itemWidth, height: expandedRowHeight)
                                         .background(Color.black.opacity(settings.layoutMode.isTaskbar ? 0.001 : 0))
                                         .contentShape(Rectangle())
                                         .scaleEffect(x: motion.scale, y: 1)
@@ -395,7 +409,9 @@ struct TaskbarView: View {
                                             autoCollapsed: autoCollapsed))
                                         .floatingBubbleContextMenu(
                                             actions: taskWindowMenuActions(for: window, groupWindows: group.windows, isCollapsedGroup: false),
-                                            iconCenterX: itemWidth < 72 * taskbarContentScale ? itemWidth / 2 : 17 * taskbarContentScale,
+                                            iconCenterX: itemWidth < 72 * taskbarContentScale
+                                                ? itemWidth / 2
+                                                : (hidesTaskCapsule ? 16 : 17) * taskbarContentScale,
                                             onVisibilityChange: onRecentPopoverVisibilityChanged)
                                         .background(TaskbarPointerHoverTracker { inside in
                                             if inside {
@@ -491,7 +507,7 @@ struct TaskbarView: View {
                 }
             }
             .overlay(alignment: .bottom) {
-                if !usesCanvas {
+                if slot == nil || draggedAppKey == favorite.id {
                     favoriteRunningIndicator(state: iconIndicatorState(for: favorite.id),
                         slot: slot, waveController: waveController)
                 }
@@ -567,12 +583,49 @@ struct TaskbarView: View {
     private func favoriteRunningIndicator(state: DockIconIndicatorState, slot: Int?,
                                           waveController: MinimalWaveTransformController) -> some View {
         let scale = taskbarContentScale
+        let isDark = colorScheme == .dark
         let indicatorSize = state.size(scale: scale)
         let center = FavoriteMagnificationLayout.runningIndicatorCenter * scale
-        let pill = Capsule().fill(Color(nsColor: state.color(isDark: colorScheme == .dark)))
+        let effect = FocusIndicatorEffect(rawValue: focusIndicatorEffectRaw) ?? .dropShadow
+        let bottomInset = max(0, center + taskbarVisualLift - indicatorSize.height / 2)
+        let baseAccent = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .controlAccentColor
+        let focusTop = Color(nsColor: baseAccent.blended(withFraction: isDark ? 0.34 : 0.24, of: .white) ?? baseAccent)
+        let focusBottom = Color(nsColor: baseAccent.blended(withFraction: isDark ? 0.14 : 0.18, of: .black) ?? baseAccent)
+        let shadowColor: Color = {
+            guard state == .focused else { return .clear }
+            switch effect {
+            case .plain, .mutedBlue: return .clear
+            case .dropShadow: return .black.opacity(isDark ? 0.65 : 0.35)
+            case .ambientGlow:
+                let glow = isDark ? (baseAccent.blended(withFraction: 0.18, of: .white) ?? baseAccent) : baseAccent
+                return Color(nsColor: glow).opacity(isDark ? 0.80 : 0.45)
+            case .liquidGlass, .softGradient: return .black.opacity(isDark ? 0.55 : 0.28)
+            }
+        }()
+        let shadowRadius: CGFloat = {
+            guard state == .focused else { return 0 }
+            switch effect {
+            case .plain, .mutedBlue: return 0
+            case .dropShadow: return 2.6 * scale
+            case .ambientGlow: return (isDark ? 4.5 : 3.0) * scale
+            case .liquidGlass: return 2.2 * scale
+            case .softGradient: return 2.4 * scale
+            }
+        }()
+        let shadowY: CGFloat = (state == .focused && (effect == .dropShadow || effect == .liquidGlass || effect == .softGradient))
+            ? 0.55 * scale : 0
+        let pill = Capsule()
+            .fill(state == .focused && effect == .softGradient
+                  ? AnyShapeStyle(LinearGradient(colors: [focusTop, focusBottom], startPoint: .top, endPoint: .bottom))
+                  : AnyShapeStyle(Color(nsColor: state.color(isDark: isDark))))
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(isDark ? 0.42 : 0.48),
+                                  lineWidth: state == .focused && effect == .liquidGlass ? 0.55 * scale : 0)
+            )
             .frame(width: indicatorSize.width, height: indicatorSize.height)
-            .padding(.bottom, max(0, center - indicatorSize.height / 2))
-            .offset(y: -taskbarVisualLift)
+            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)
+            .padding(.bottom, bottomInset)
             .opacity(state == .none ? 0 : 1)
             .animation(reducesTaskbarMotion ? nil : .spring(response: 0.36, dampingFraction: 0.78), value: state)
             .allowsHitTesting(false)
@@ -580,9 +633,11 @@ struct TaskbarView: View {
         return Group {
             if let slot {
                 MinimalWaveLayerBox(controller: waveController, role: .indicator(slot: slot)) {
-                    pill
+                    Color.clear
+                        .overlay(alignment: .bottom) { pill }
                 }
-                .frame(width: max(indicatorSize.width, 4) + 4, height: center + max(indicatorSize.height, 3) + taskbarVisualLift + 4)
+                .frame(width: max(indicatorSize.width, 4) + 12,
+                       height: center + taskbarVisualLift + max(indicatorSize.height, 4) + 8)
             } else {
                 pill
             }
@@ -620,8 +675,6 @@ struct TaskbarView: View {
 
     private func applicationsContextMenuActions() -> [FavoriteShelfMenuAction] {
         DockNativeMenuBuilder.applicationsMenu(
-            currentHoverBehavior: recentAppHoverBehavior,
-            onSetHoverBehavior: { recentAppHoverBehavior = $0 },
             onOpenApplicationsFolder: {
                 onPerformWindowAction {
                     NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
@@ -757,7 +810,7 @@ struct TaskbarView: View {
         }
         for index in layout.keys.indices {
             let key = layout.keys[index]
-            if let group = groupsByID[key], group.windows.count > 1 {
+            if let group = groupsByID[key], showsAsTaskCapsulesInMinimalMode(group) {
                 if settings.singleIconAppIDs.contains(key) {
                     let displayed = isCollapsed(group, autoCollapsed: autoCollapsed)
                         ? Array(group.windows.prefix(1)) : group.windows
@@ -872,9 +925,7 @@ struct TaskbarView: View {
             slotCenters.append(trashStart + trashSlotWidth / 2)
             iconWidths.append(FavoriteMagnificationLayout.iconSize * taskbarContentScale)
             slotWidths.append(trashSlotWidth)
-            let trashHitBoundary = trashStart - (showsInlineControls && downloadTasks.isEmpty
-                ? (taskbarItemSpacing + trashSeparatorSpacing) / 2 : 0)
-            hitRanges.append(trashHitBoundary..<(trashStart + trashSlotWidth))
+            hitRanges.append(trashStart..<(trashStart + trashSlotWidth))
             if outerEdgeWidth >= 0.5 {
                 let rightBoundary = trashStart + trashSlotWidth
                 let availableRight = max(0, canvasWidth - rightBoundary)
@@ -1021,6 +1072,7 @@ struct TaskbarView: View {
                 shortcutLabel: slotShortcut,
                 isDimmed: minimalContextMenuID == favorite.id,
                 isHidden: isHidden,
+                showsIndicatorWhenHidden: isHidden && draggedAppKey != key,
                 extraOffsetX: taskbarItemOffset(for: favorite.id) + gapOffset(for: start)
             ))
         }
@@ -1165,7 +1217,7 @@ struct TaskbarView: View {
                     let start = groupStarts[key] ?? 0
                     let groupWidth = max(0, (groupEnds[key] ?? start) - start)
                     Group {
-                        if let group, group.windows.count > 1 {
+                        if let group, showsAsTaskCapsulesInMinimalMode(group) {
                             let groupTaskSlot = group.windows.first.flatMap { taskSlots[$0.id] }
                             if let groupTaskSlot {
                                 MinimalWaveLayerBox(controller: waveController, role: .task(slot: groupTaskSlot), passesThroughHitTest: false) {
@@ -1426,7 +1478,6 @@ struct TaskbarView: View {
         DownloadTaskItemView(task: task, width: downloadItemWidth(task),
             height: taskbarItemHeight, scale: taskbarContentScale,
             fontSize: settings.taskbarItemFontSize,
-            highlightStyle: settings.taskItemHighlightStyle,
             transparency: settings.nonSelectedItemTransparency,
             onOpenDownloads: { onPerformWindowAction { BrowserDownloadNavigation.open(task.browser) } },
             onOpenFile: { finished in onPerformWindowAction {
@@ -1803,28 +1854,12 @@ struct TaskbarView: View {
                             .leading,
                             showsFavorites || showsRecentApps
                                 ? 0
-                                : (settings.layoutMode == .dockCompanion ? 2 : 8) * taskbarPanelScale
+                                : 8 * taskbarPanelScale
                         )
                         }
                         .offset(x: settings.layoutMode.isTaskbar && showsFavorites ? favoriteHoverTrailingSpace : 0)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     }
-                }
-
-                if showsControls && settings.layoutMode == .dockCompanion
-                    && settings.dockCompanionShowsBottomBar {
-                    HStack(spacing: 2 * taskbarPanelScale) {
-                        TaskbarControlButton(
-                            systemImage: canRestoreHiddenApplications ? "rectangle.stack" : "arrow.down.to.line",
-                            help: canRestoreHiddenApplications ? "恢复刚才隐藏的 App" : "隐藏全部 App",
-                            scale: taskbarContentScale,
-                            isTaskbarMode: false,
-                            action: onToggleAllApplications
-                        )
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-                    .padding(.horizontal, 8 * taskbarPanelScale)
                 }
             }
             .frame(height: taskbarBaseHeight)
@@ -1835,8 +1870,7 @@ struct TaskbarView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
         .background(alignment: .bottom) {
-            if (!minimalMode || !isAccessibilityTrusted)
-                && (settings.layoutMode.isTaskbar || !windows.isEmpty || (showsControls && settings.dockCompanionShowsBottomBar)) {
+            if !minimalMode || !isAccessibilityTrusted {
                 taskbarSurface()
                     .padding(.leading, settings.layoutMode.isTaskbar
                         ? max(0, effectiveSideInset - favoriteLeadingExtension) : 0)
@@ -1939,7 +1973,7 @@ struct TaskbarView: View {
         }
         let groups = appGroups.map { group in
             let widths = group.windows.map { window in
-                if minimalMode && group.windows.count == 1 { return MinimalTaskbarSizing.iconSlotWidth * scale }
+                if minimalMode && !showsAsTaskCapsulesInMinimalMode(group) { return MinimalTaskbarSizing.iconSlotWidth * scale }
                 return taskbarWindowWidth(title: TaskbarItemSizing.displayTitle(window.title,
                     bundleIdentifier: window.bundleIdentifier))
             }
@@ -1966,13 +2000,10 @@ struct TaskbarView: View {
     }
 
     private func taskItemWidths(for totalWidth: CGFloat, autoCollapsed: Set<String>) -> [String: CGFloat] {
-        let fusionWidth = settings.layoutMode == .dockCompanion ? taskbarItemWidth(for: totalWidth) : 0
         return Dictionary(uniqueKeysWithValues: appGroups.flatMap { group in
             group.windows.map { window in
                 let width: CGFloat
-                if settings.layoutMode == .dockCompanion {
-                    width = fusionWidth
-                } else if settings.singleIconAppIDs.contains(group.id) {
+                if settings.singleIconAppIDs.contains(group.id) {
                     width = MinimalTaskbarSizing.iconSlotWidth * taskbarPanelScale
                 } else {
                     let title = isCollapsed(group, autoCollapsed: autoCollapsed)
@@ -1985,66 +2016,16 @@ struct TaskbarView: View {
         })
     }
 
-    private func taskbarItemWidth(for totalWidth: CGFloat) -> CGFloat {
-        guard !windows.isEmpty else { return 0 }
-        let controlsAndPadding: CGFloat
-        if settings.layoutMode == .dockCompanion {
-            if !showsControls {
-                controlsAndPadding = 0
-            } else {
-                controlsAndPadding = (settings.dockCompanionShowsBottomBar ? 48 : 8) * taskbarPanelScale
-            }
-        } else {
-            controlsAndPadding = 16 * taskbarPanelScale
-        }
-        let favoriteItemCount = shelfApps.count
-            + (settings.layoutMode.isTaskbar && showsControls ? 1 + settings.favoriteFolders.count : 0)
-            + (showsRecentApps ? 1 : 0)
-        let favoriteWidth: CGFloat
-        if !showsFavorites || favoriteItemCount == 0 {
-            favoriteWidth = 0
-        } else if settings.layoutMode.isTaskbar {
-            favoriteWidth = TaskbarFavoriteLaneLayout.contentWidth(
-                appCount: shelfApps.count,
-                folderCount: showsControls ? settings.favoriteFolders.count : 0,
-                showsTrash: showsControls,
-                showsApplications: showsRecentApps) * taskbarPanelScale
-                + 5 * taskbarPanelScale
-        } else {
-            favoriteWidth = (CGFloat(favoriteItemCount) * 32
-                + CGFloat(max(favoriteItemCount - 1, 0)) * 2 + 14) * taskbarPanelScale
-                + FavoriteMagnificationLayout.idleSideClearance(for: taskbarPanelScale)
-        }
-        let recentApplicationWidth: CGFloat = showsRecentApps && !showsFavorites ? 40 * taskbarPanelScale : 0
-        let displayCount = appGroups.reduce(0) { $0 + (isCollapsed($1) ? 1 : $1.windows.count) }
-        let totalSpacing = CGFloat(max(displayCount - 1, 0)) * taskbarItemSpacing
-        let available = max(
-            totalWidth - controlsAndPadding - favoriteWidth - recentApplicationWidth - totalSpacing,
-            0
-        )
-        let maximumWidth = settings.layoutMode == .dockCompanion
-            ? DockCompanionSizing.maximumItemWidth(for: settings.dockCompanionHeight)
-            : 148 * taskbarPanelScale
-        let minimumWidth = settings.layoutMode == .dockCompanion
-            ? DockCompanionSizing.minimumItemWidth(for: settings.dockCompanionHeight)
-            : 27 * taskbarPanelScale
-        return min(maximumWidth, max(minimumWidth, available / CGFloat(displayCount)))
-    }
-
     private var taskbarBaseHeight: CGFloat {
-        settings.layoutMode == .dockCompanion ? settings.dockCompanionHeight : settings.taskbarHeight
+        settings.taskbarHeight
     }
 
     private var taskbarPanelScale: CGFloat {
-        settings.layoutMode == .dockCompanion
-            ? DockCompanionSizing.scale(for: settings.dockCompanionHeight)
-            : settings.taskbarHeight / SettingsStore.layoutReferenceTaskbarHeight
+        settings.taskbarHeight / SettingsStore.layoutReferenceTaskbarHeight
     }
 
     private var taskbarContentScale: CGFloat {
-        settings.layoutMode == .dockCompanion
-            ? DockCompanionSizing.contentScale(for: settings.dockCompanionHeight)
-            : settings.taskbarHeight / SettingsStore.layoutReferenceTaskbarHeight
+        settings.taskbarHeight / SettingsStore.layoutReferenceTaskbarHeight
     }
 
     private var taskbarItemHeight: CGFloat {
@@ -2053,16 +2034,13 @@ struct TaskbarView: View {
 
     private var taskbarItemSpacing: CGFloat {
         switch settings.layoutMode {
-        case .dockCompanion: return DockCompanionSizing.itemSpacing(for: settings.dockCompanionHeight)
         case .minimal: return MinimalTaskbarSizing.itemSpacing * taskbarPanelScale
         case .taskbar: return 4 * taskbarPanelScale
         }
     }
 
     private var appReorderAnimation: Animation {
-        reducesTaskbarMotion ? .easeOut(duration: 0.08) : settings.layoutMode.isTaskbar
-            ? .spring(response: 0.30, dampingFraction: 0.86)
-            : .easeOut(duration: 0.16)
+        reducesTaskbarMotion ? .easeOut(duration: 0.08) : .spring(response: 0.30, dampingFraction: 0.86)
     }
 
     private var orderedWindows: [WindowModel] {
@@ -2070,17 +2048,9 @@ struct TaskbarView: View {
     }
 
     private func shortcutLabel(for window: WindowModel) -> String? {
-        let isCompanionLeft = settings.layoutMode == .dockCompanion && !showsControls
-        let labels = isCompanionLeft
-            ? OptionWindowHotKeyMonitor.favoriteShortcutLabels.prefix(8).map { $0 }
-            : settings.layoutMode == .dockCompanion
-                ? OptionWindowHotKeyMonitor.windowShortcutLabels.prefix(5).map { $0 }
-                : OptionWindowHotKeyMonitor.windowShortcutLabels
-        let registeredIndices = isCompanionLeft
-            ? settings.activeFavoriteShortcutIndices : settings.activeTaskbarShortcutIndices
-        let shortcutWindows = settings.layoutMode == .dockCompanion
-            ? fusionShortcutWindows : orderedWindows
-        guard let index = shortcutWindows.prefix(labels.count)
+        let labels = OptionWindowHotKeyMonitor.windowShortcutLabels
+        let registeredIndices = settings.activeTaskbarShortcutIndices
+        guard let index = orderedWindows.prefix(labels.count)
                 .firstIndex(where: { $0.id == window.id }),
               registeredIndices.contains(index + 1) else { return nil }
         return labels[index]
@@ -2102,18 +2072,6 @@ struct TaskbarView: View {
                   let groupedWindows = grouped[window.appKey] else { return nil }
             return AppWindowGroup(id: window.appKey, windows: groupedWindows)
         }
-    }
-
-    private var fusionShortcutWindows: [WindowModel] {
-        var result: [WindowModel] = []
-        for group in appGroups {
-            if group.windows.count >= settings.dockCompanionCollapseThreshold {
-                result.append(group.windows.first(where: \.isFocused) ?? group.windows[0])
-            } else {
-                result.append(contentsOf: group.windows)
-            }
-        }
-        return result
     }
 
     private func taskbarReorderGesture(for window: WindowModel, itemWidths: [String: CGFloat],
@@ -2471,7 +2429,7 @@ struct TaskbarView: View {
             let keys = settings.orderedMinimalAppKeys(with: groups.map(\.id))
             let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
             let widths: [[CGFloat]] = keys.map { key in
-                guard let group = groupsByID[key], group.windows.count > 1 else {
+                guard let group = groupsByID[key], showsAsTaskCapsulesInMinimalMode(group) else {
                     return [MinimalTaskbarSizing.iconSlotWidth * taskbarContentScale]
                 }
                 let displayed = isCollapsed(group, autoCollapsed: autoCollapsed)
@@ -2803,6 +2761,63 @@ private struct TaskbarFocusIndicator: View {
     }
 }
 
+private struct MinimalTaskDockStyleIndicator: View {
+    let state: DockIconIndicatorState
+    let scale: CGFloat
+    @AppStorage(DeveloperDebugSettings.focusIndicatorEffectKey)
+    private var focusIndicatorEffectRaw = FocusIndicatorEffect.mutedBlue.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let indicatorSize = state.size(scale: scale)
+        let center = FavoriteMagnificationLayout.runningIndicatorCenter * scale
+        let effect = FocusIndicatorEffect(rawValue: focusIndicatorEffectRaw) ?? .mutedBlue
+        let bottomInset = max(0, center - indicatorSize.height / 2)
+        let baseAccent = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .controlAccentColor
+        let focusTop = Color(nsColor: baseAccent.blended(withFraction: isDark ? 0.34 : 0.24, of: .white) ?? baseAccent)
+        let focusBottom = Color(nsColor: baseAccent.blended(withFraction: isDark ? 0.14 : 0.18, of: .black) ?? baseAccent)
+        let shadowColor: Color = {
+            guard state == .focused else { return .clear }
+            switch effect {
+            case .plain, .mutedBlue: return .clear
+            case .dropShadow: return .black.opacity(isDark ? 0.65 : 0.35)
+            case .ambientGlow:
+                let glow = isDark ? (baseAccent.blended(withFraction: 0.18, of: .white) ?? baseAccent) : baseAccent
+                return Color(nsColor: glow).opacity(isDark ? 0.80 : 0.45)
+            case .liquidGlass, .softGradient: return .black.opacity(isDark ? 0.55 : 0.28)
+            }
+        }()
+        let shadowRadius: CGFloat = {
+            guard state == .focused else { return 0 }
+            switch effect {
+            case .plain, .mutedBlue: return 0
+            case .dropShadow: return 2.6 * scale
+            case .ambientGlow: return (isDark ? 4.5 : 3.0) * scale
+            case .liquidGlass: return 2.2 * scale
+            case .softGradient: return 2.4 * scale
+            }
+        }()
+        let shadowY: CGFloat = (state == .focused && (effect == .dropShadow || effect == .liquidGlass || effect == .softGradient))
+            ? 0.55 * scale : 0
+
+        Capsule()
+            .fill(state == .focused && effect == .softGradient
+                  ? AnyShapeStyle(LinearGradient(colors: [focusTop, focusBottom], startPoint: .top, endPoint: .bottom))
+                  : AnyShapeStyle(Color(nsColor: state.color(isDark: isDark))))
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(isDark ? 0.42 : 0.48),
+                                  lineWidth: state == .focused && effect == .liquidGlass ? 0.55 * scale : 0)
+            )
+            .frame(width: indicatorSize.width, height: indicatorSize.height)
+            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)
+            .padding(.bottom, bottomInset)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 private struct TaskbarCollapsedAppView: View {
     let windows: [WindowModel]
     let profileAvatars: [String: EdgeProfileAvatar]
@@ -2814,6 +2829,7 @@ private struct TaskbarCollapsedAppView: View {
     let contentScale: CGFloat
     let taskbarFontSize: CGFloat
     var iconOnly = false
+    var hidesCapsule = false
     var distinctStates = false
     let nonSelectedItemTransparency: Double
     let progress: Double?
@@ -2826,6 +2842,7 @@ private struct TaskbarCollapsedAppView: View {
     @State private var isShowingWindows = false
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     private var sharedProfileAvatar: EdgeProfileAvatar? {
         guard profileAvatars.count == windows.count, let avatar = profileAvatars.values.first,
@@ -2836,14 +2853,18 @@ private struct TaskbarCollapsedAppView: View {
     var body: some View {
         let representative = windows.first(where: \.isFocused) ?? windows[0]
         let compact = iconOnly || availableWidth < 70 * contentScale
-        let baseIconSize = (iconOnly ? FavoriteMagnificationLayout.iconSize
+        let baseIconSize = ((iconOnly || hidesCapsule) ? FavoriteMagnificationLayout.iconSize
             : (compact ? 18.0 : 22.0)) * contentScale
-        let iconSize = iconOnly ? baseIconSize : baseIconSize + 2 * contentScale
+        let iconSize = (iconOnly || hidesCapsule) ? baseIconSize : baseIconSize + 2 * contentScale
         let capsuleRadius = 7 * contentScale
-        let trailingInset = iconOnly ? 0 : (compact ? 2 : 7) * contentScale
-        let leadingInset = trailingInset
+        let leadingInset = iconOnly ? 0 : (hidesCapsule ? (compact ? 2 : 3) : (compact ? 2 : 7)) * contentScale
+        let trailingInset = iconOnly ? 0 : (hidesCapsule ? (compact ? 2 : 6) : (compact ? 2 : 7)) * contentScale
+        let containerHeight = hidesCapsule ? hitHeight : itemHeight
+        let textShadowColor: Color = hidesCapsule
+            ? (colorScheme == .dark ? Color.black.opacity(0.55) : .clear)
+            : (isFocused ? .clear : Color.black.opacity(0.8))
         Button { isShowingWindows.toggle() } label: {
-            HStack(spacing: 7 * contentScale) {
+            HStack(spacing: (hidesCapsule ? 6 : 7) * contentScale) {
                 TaskbarApplicationIcon(
                     bundleIdentifier: representative.bundleIdentifier,
                     fallbackIcon: representative.applicationIcon
@@ -2866,7 +2887,7 @@ private struct TaskbarCollapsedAppView: View {
                     Text(representative.applicationName)
                         .font(.system(size: taskbarFontSize * contentScale, weight: isFocused ? .semibold : .medium))
                         .foregroundStyle(Color.primary)
-                        .shadow(color: isFocused ? .clear : Color.black.opacity(0.8), radius: 1.5)
+                        .shadow(color: textShadowColor, radius: hidesCapsule ? 1.2 : 1.5)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Text("\(windows.count)")
@@ -2874,7 +2895,7 @@ private struct TaskbarCollapsedAppView: View {
                         .foregroundStyle(Color.primary.opacity(0.82))
                         .padding(.horizontal, 5 * contentScale)
                         .padding(.vertical, 2 * contentScale)
-                        .background(Color.white.opacity(0.18), in: Capsule())
+                        .background(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule())
                     if let progress, availableWidth >= 125 * contentScale {
                         TaskItemProgressLabel(value: progress, scale: contentScale)
                     }
@@ -2882,9 +2903,9 @@ private struct TaskbarCollapsedAppView: View {
             }
             .padding(.leading, leadingInset)
             .padding(.trailing, trailingInset)
-            .frame(maxWidth: .infinity, minHeight: itemHeight, maxHeight: itemHeight)
+            .frame(maxWidth: .infinity, minHeight: containerHeight, maxHeight: containerHeight)
             .background {
-                if !iconOnly {
+                if !iconOnly && !hidesCapsule {
                     ZStack {
                         TaskbarReadableItemSurface(cornerRadius: capsuleRadius,
                             isHovered: isHovered, isFocused: isFocused,
@@ -2894,10 +2915,16 @@ private struct TaskbarCollapsedAppView: View {
                         }
                     }
                     .frame(height: itemHeight)
-                        }
+                }
             }
             .overlay(alignment: .bottomLeading) {
-                if (progress == nil || iconOnly) && isFocused {
+                if hidesCapsule && !iconOnly {
+                    if progress == nil {
+                        MinimalTaskDockStyleIndicator(state: isFocused ? .focused : .hasWindow, scale: contentScale)
+                            .frame(width: iconSize)
+                            .padding(.leading, leadingInset)
+                    }
+                } else if (progress == nil || iconOnly) && isFocused {
                     TaskbarFocusIndicator(iconWidth: iconOnly ? iconSize * 0.65 : baseIconSize,
                         scale: contentScale)
                         .frame(width: iconSize)
@@ -2925,7 +2952,9 @@ private struct TaskbarCollapsedAppView: View {
         .accessibilityValue(isFocused ? "当前焦点窗口"
             : isHovered ? "鼠标悬停" : "非焦点窗口")
         .floatingBubbleContextMenu(actions: contextMenuActions(),
-            iconCenterX: availableWidth < 72 * contentScale ? availableWidth / 2 : 17 * contentScale,
+            iconCenterX: availableWidth < 72 * contentScale
+                ? availableWidth / 2
+                : (hidesCapsule ? 16 : 17) * contentScale,
             onVisibilityChange: { isOpen in
                 if isOpen { isShowingWindows = false }
                 onContextMenuVisibilityChanged(isOpen)
@@ -3077,7 +3106,6 @@ private struct DownloadTaskItemView: View {
     let height: CGFloat
     let scale: CGFloat
     let fontSize: CGFloat
-    let highlightStyle: TaskItemHighlightStyle
     let transparency: Double
     let onOpenDownloads: () -> Void
     let onOpenFile: (@escaping (Bool) -> Void) -> Void
@@ -3163,7 +3191,7 @@ private struct DownloadTaskItemView: View {
         .background {
             TaskbarReadableItemSurface(cornerRadius: 7 * scale, isHovered: hovered, transparency: transparency)
             RoundedRectangle(cornerRadius: 7 * scale)
-                .fill(highlight.opacity(hovered ? (highlightStyle == .systemAccent ? 0.13 : 0.18) : 0))
+                .fill(highlight.opacity(hovered ? 0.14 : 0))
             if let progress = task.progress {
                 TaskItemProgressFill(value: progress, cornerRadius: 7 * scale)
             RoundedRectangle(cornerRadius: 7 * scale)
@@ -3203,12 +3231,14 @@ struct WindowTaskItemView: View {
     var contentScale: CGFloat = 1
     var taskbarFontSize: CGFloat = SettingsStore.defaultTaskbarItemFontSize
     var distinctStates = false
+    var hidesCapsule = false
     var progress: Double? = nil
     var visualLift: CGFloat = 0
     var taskbarBaseHeight: CGFloat = SettingsStore.layoutReferenceTaskbarHeight
     var magnifiedPeakScale: CGFloat = 1
     var isHovered = false
     var focusOverride: Bool? = nil
+    @Environment(\.colorScheme) private var colorScheme
     private var isFocused: Bool { focusOverride ?? window.isFocused }
 
     private var taskItemTitle: String {
@@ -3218,15 +3248,20 @@ struct WindowTaskItemView: View {
     var body: some View {
         let capsuleRadius = 7 * contentScale
         let showsTitle = availableWidth >= textVisibilityWidth
-        let trailingInset = (showsTitle ? 8 : 3) * contentScale
-        let leadingInset = trailingInset
-        return HStack(alignment: .center, spacing: availableWidth < textVisibilityWidth ? 0 : 7 * contentScale) {
+        let leadingInset = (hidesCapsule ? (showsTitle ? 3 : 2) : (showsTitle ? 8 : 3)) * contentScale
+        let trailingInset = (hidesCapsule ? (showsTitle ? 6 : 2) : (showsTitle ? 8 : 3)) * contentScale
+        let containerHeight = hidesCapsule ? taskbarBaseHeight : itemHeight
+        let resolvedIconSize = hidesCapsule ? FavoriteMagnificationLayout.iconSize * contentScale : iconSize
+        let textShadowColor: Color = hidesCapsule
+            ? (colorScheme == .dark ? Color.black.opacity(0.55) : .clear)
+            : (!isFocused ? Color.black.opacity(0.8) : .clear)
+        return HStack(alignment: .center, spacing: availableWidth < textVisibilityWidth ? 0 : (hidesCapsule ? 6 : 7) * contentScale) {
             TaskbarApplicationIcon(
                 bundleIdentifier: window.bundleIdentifier,
                 fallbackIcon: window.applicationIcon ?? fallbackIcon,
-                size: iconSize
+                size: resolvedIconSize
             )
-                .edgeProfileAvatar(profileAvatar, iconSize: iconSize)
+                .edgeProfileAvatar(profileAvatar, iconSize: resolvedIconSize)
                 .overlay(alignment: .topTrailing) {
                     if let shortcutLabel {
                         Text(shortcutLabel)
@@ -3247,8 +3282,7 @@ struct WindowTaskItemView: View {
                             weight: isFocused ? .semibold : .medium
                         ))
                         .foregroundStyle(Color.primary)
-                        .shadow(color: !isFocused
-                            ? Color.black.opacity(0.8) : .clear, radius: 1.5)
+                        .shadow(color: textShadowColor, radius: hidesCapsule ? 1.2 : 1.5)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -3260,21 +3294,29 @@ struct WindowTaskItemView: View {
         }
         .padding(.leading, leadingInset)
         .padding(.trailing, trailingInset)
-        .frame(maxWidth: .infinity, minHeight: itemHeight, maxHeight: itemHeight, alignment: availableWidth < textVisibilityWidth ? .center : .leading)
+        .frame(maxWidth: .infinity, minHeight: containerHeight, maxHeight: containerHeight, alignment: availableWidth < textVisibilityWidth ? .center : .leading)
         .background {
-            ZStack {
-                TaskbarReadableItemSurface(cornerRadius: capsuleRadius,
-                    isHovered: isHovered, isFocused: isFocused, usesSubtleHoverPill: true, distinctStates: distinctStates)
-                if let progress {
-                    TaskItemProgressFill(value: progress, cornerRadius: capsuleRadius)
+            if !hidesCapsule {
+                ZStack {
+                    TaskbarReadableItemSurface(cornerRadius: capsuleRadius,
+                        isHovered: isHovered, isFocused: isFocused, usesSubtleHoverPill: true, distinctStates: distinctStates)
+                    if let progress {
+                        TaskItemProgressFill(value: progress, cornerRadius: capsuleRadius)
+                    }
                 }
+                .frame(height: itemHeight)
             }
-            .frame(height: itemHeight)
         }
         .overlay(alignment: .bottomLeading) {
-            if progress == nil && isFocused {
+            if hidesCapsule {
+                if progress == nil {
+                    MinimalTaskDockStyleIndicator(state: isFocused ? .focused : .hasWindow, scale: contentScale)
+                        .frame(width: resolvedIconSize)
+                        .padding(.leading, leadingInset)
+                }
+            } else if progress == nil && isFocused {
                 TaskbarFocusIndicator(iconWidth: baseIconSize, scale: contentScale)
-                    .frame(width: iconSize)
+                    .frame(width: resolvedIconSize)
                     .padding(.leading, leadingInset)
             }
         }
@@ -3291,7 +3333,7 @@ struct WindowTaskItemView: View {
             let magnifiedIconTop = (FavoriteMagnificationLayout.iconBottomInset
                 - FavoriteMagnificationLayout.lift(for: magnifiedPeakScale)
                 + FavoriteMagnificationLayout.iconSize * magnifiedPeakScale) * contentScale
-            let taskItemTop = (taskbarBaseHeight + itemHeight) / 2
+            let taskItemTop = (taskbarBaseHeight + containerHeight) / 2
             let extraLift = max(0, magnifiedIconTop - taskItemTop)
             MinimalNameHintAnchor(
                 title: window.applicationName,
@@ -3349,15 +3391,96 @@ private struct TaskbarControlButton: View {
 }
 
 private enum InstalledApplicationCatalog {
-    static func load() -> [FavoriteApp] {
+    struct Snapshot {
+        let applications: [FavoriteApp]
+        let bundleStemsByID: [String: String]
+        let newlyInstalled: [(app: FavoriteApp, addedDate: Date)]
+    }
+
+    private static let lock = NSLock()
+    private static var cachedSignature: String?
+    private static var cachedSnapshot: Snapshot?
+    private static var prewarmScheduled = false
+
+    private static var catalogRoots: [URL] {
         let manager = FileManager.default
-        let roots = [
+        return [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications", isDirectory: true),
             manager.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Library/CoreServices/Applications", isDirectory: true)
         ]
+    }
+
+    private static func currentRootsSignature() -> String {
+        let fm = FileManager.default
+        var parts: [String] = []
+        parts.reserveCapacity(5)
+        for root in catalogRoots {
+            if let attrs = try? fm.attributesOfItem(atPath: root.path),
+               let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 {
+                parts.append(String(Int64(mtime * 1000)))
+            } else {
+                parts.append("0")
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    static func cachedSnapshotIfValid() -> Snapshot? {
+        let sig = currentRootsSignature()
+        lock.lock()
+        defer { lock.unlock() }
+        guard cachedSignature == sig else { return nil }
+        return cachedSnapshot
+    }
+
+    static func latestCachedSnapshot() -> Snapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedSnapshot
+    }
+
+    static func loadSnapshot() -> Snapshot {
+        if let valid = cachedSnapshotIfValid() {
+            return valid
+        }
+        let sig = currentRootsSignature()
+        let apps = load()
+        var stems: [String: String] = [:]
+        stems.reserveCapacity(apps.count)
+        for app in apps {
+            if let path = app.bundlePath, !path.isEmpty {
+                stems[app.id] = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            }
+        }
+        let recent = loadNewlyInstalled()
+        let snapshot = Snapshot(applications: apps, bundleStemsByID: stems, newlyInstalled: recent)
+        lock.lock()
+        cachedSignature = sig
+        cachedSnapshot = snapshot
+        lock.unlock()
+        FavoriteApplicationIcon.prewarmThumbnails(for: apps, size: 30)
+        return snapshot
+    }
+
+    static func prewarmIfNeeded() {
+        lock.lock()
+        if prewarmScheduled {
+            lock.unlock()
+            return
+        }
+        prewarmScheduled = true
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) {
+            _ = loadSnapshot()
+        }
+    }
+
+    static func load() -> [FavoriteApp] {
+        let manager = FileManager.default
+        let roots = catalogRoots
         var applications: [FavoriteApp] = []
         var seen = Set<String>()
         for root in roots {
@@ -3397,18 +3520,124 @@ private enum InstalledApplicationCatalog {
         }
         return nil
     }
+
+    static func loadNewlyInstalled(maxAge: TimeInterval = NewlyInstalledAppStore.maxInstallAge) -> [(app: FavoriteApp, addedDate: Date)] {
+        let manager = FileManager.default
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-maxAge)
+        let selfBundleID = Bundle.main.bundleIdentifier
+        let roots = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            manager.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+        ]
+        let keys: Set<URLResourceKey> = [.addedToDirectoryDateKey, .creationDateKey, .localizedNameKey]
+        var results: [(app: FavoriteApp, addedDate: Date)] = []
+        var seen = Set<String>()
+        for root in roots {
+            guard let urls = try? manager.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in urls where url.pathExtension.lowercased() == "app" {
+                let values = try? url.resourceValues(forKeys: keys)
+                guard let addedDate = values?.addedToDirectoryDate ?? values?.creationDate,
+                      addedDate >= cutoff else { continue }
+                guard let bundle = Bundle(url: url.resolvingSymlinksInPath()) else { continue }
+                if let selfBundleID, bundle.bundleIdentifier == selfBundleID { continue }
+                let fileName = manager.displayName(atPath: url.path)
+                let id = bundle.bundleIdentifier ?? "name:\(fileName)"
+                guard seen.insert(id).inserted else { continue }
+                let name = chineseDisplayName(for: bundle)
+                    ?? (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                    ?? fileName
+                let app = FavoriteApp(
+                    id: id,
+                    bundleIdentifier: bundle.bundleIdentifier,
+                    applicationName: name,
+                    bundlePath: url.path
+                )
+                results.append((app: app, addedDate: addedDate))
+            }
+        }
+        return results.sorted {
+            if $0.addedDate != $1.addedDate { return $0.addedDate > $1.addedDate }
+            return $0.app.applicationName.localizedStandardCompare($1.app.applicationName) == .orderedAscending
+        }
+    }
+}
+
+enum NewlyInstalledAppStore {
+    static let maxInstallAge: TimeInterval = 3 * 24 * 3600
+    static let maxOpenCount = 0
+
+    private static let dismissedKey = "taskdock.dismissedNewAppTimestampsV1"
+    private static let openHistoryKey = "taskdock.newAppOpenHistoryV1"
+    private static let cacheLock = NSLock()
+    private static var cachedDismissed: [String: TimeInterval]?
+    private static var cachedOpenHistory: [String: [TimeInterval]]?
+
+    private static func dismissedTimestamps() -> [String: TimeInterval] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cachedDismissed { return cachedDismissed }
+        let loaded = (UserDefaults.standard.dictionary(forKey: dismissedKey) as? [String: TimeInterval]) ?? [:]
+        cachedDismissed = loaded
+        return loaded
+    }
+
+    private static func openHistory() -> [String: [TimeInterval]] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cachedOpenHistory { return cachedOpenHistory }
+        let loaded = (UserDefaults.standard.dictionary(forKey: openHistoryKey) as? [String: [TimeInterval]]) ?? [:]
+        cachedOpenHistory = loaded
+        return loaded
+    }
+
+    static func dismiss(_ appID: String, at date: Date = Date()) {
+        var dict = dismissedTimestamps()
+        dict[appID] = date.timeIntervalSince1970
+        cacheLock.lock()
+        cachedDismissed = dict
+        cacheLock.unlock()
+        UserDefaults.standard.set(dict, forKey: dismissedKey)
+    }
+
+    static func recordOpen(_ appID: String, at date: Date = Date()) {
+        let now = date.timeIntervalSince1970
+        var history = openHistory()
+        var timestamps = (history[appID] ?? []).filter { now - $0 <= maxInstallAge * 2 }
+        // Deduplicate rapid duplicate notifications for the same single launch (within 2s).
+        if let last = timestamps.last, abs(now - last) < 2.0 { return }
+        timestamps.append(now)
+        history[appID] = timestamps
+        cacheLock.lock()
+        cachedOpenHistory = history
+        cacheLock.unlock()
+        UserDefaults.standard.set(history, forKey: openHistoryKey)
+    }
+
+    static func isEligible(_ appID: String, addedDate: Date) -> Bool {
+        let addedTS = addedDate.timeIntervalSince1970
+        if let dismissedTS = dismissedTimestamps()[appID], dismissedTS >= addedTS - 1 {
+            return false
+        }
+        let opensSinceInstall = (openHistory()[appID] ?? []).filter { $0 >= addedTS - 1 }.count
+        return opensSinceInstall <= maxOpenCount
+    }
 }
 
 private struct ApplicationsGridIcon: View, Equatable {
     let highlighted: Bool
 
-    private static let idleImage = makeImage(backgroundWhite: 0.27)
-    private static let highlightedImage = makeImage(backgroundWhite: 0.34)
+    private static let idleImage = makeImage(highlighted: false)
+    private static let highlightedImage = makeImage(highlighted: true)
     static let idleNSImage: NSImage = {
         guard let cgImage = idleImage else {
-            return NSImage(systemSymbolName: "square.grid.2x2.fill", accessibilityDescription: nil) ?? NSImage()
+            return NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: nil) ?? NSImage()
         }
-        return NSImage(cgImage: cgImage, size: NSSize(width: 108, height: 108))
+        return NSImage(cgImage: cgImage, size: NSSize(width: 128, height: 128))
     }()
 
     var body: some View {
@@ -3417,45 +3646,102 @@ private struct ApplicationsGridIcon: View, Equatable {
                 .resizable()
                 .interpolation(.high)
         } else {
-            Image(systemName: "square.grid.2x2.fill")
+            Image(systemName: "square.grid.3x3.fill")
                 .resizable().scaledToFit()
                 .foregroundStyle(.white)
                 .accessibilityHidden(true)
         }
     }
 
-    // Render the background and all four marks at a fixed resolution. Only the
-    // resulting image is translated and scaled by the taskbar's hover animation.
-    private static func makeImage(backgroundWhite: CGFloat) -> CGImage? {
-        let pixels = 108
+    // Render the silver-frost Launchpad-style 3x3 icon at high resolution so
+    // scaling during hover wave magnification remains razor sharp.
+    private static func makeImage(highlighted: Bool) -> CGImage? {
+        let pixels = 256
+        let space = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(data: nil, width: pixels, height: pixels,
-            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitsPerComponent: 8, bytesPerRow: 0, space: space,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.translateBy(x: 0, y: CGFloat(pixels))
-        context.scaleBy(x: 4, y: -4)
-        let background = CGPath(roundedRect: CGRect(x: 0.35, y: 0.35, width: 26.3, height: 26.3),
-            cornerWidth: 8, cornerHeight: 8, transform: nil)
-        context.setFillColor(red: backgroundWhite, green: backgroundWhite, blue: backgroundWhite, alpha: 0.88)
-        context.addPath(background)
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+        // Work in a 128x128 coordinate system with y=0 at bottom (standard CoreGraphics).
+        context.scaleBy(x: 2, y: 2)
+
+        // Match Apple HIG macOS app icon squircle proportion (824/1024 ≈ 80.5% of canvas)
+        // so visual size matches Finder, Calendar, Notes, and other native icons identically.
+        let box = CGRect(x: 12.5, y: 12.5, width: 103, height: 103)
+        let cornerRadius: CGFloat = 23.2
+        let backgroundPath = CGPath(roundedRect: box, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
+
+        // Subtle native icon drop shadow within the HIG transparent margin
+        context.saveGState()
+        context.setShadow(
+            offset: CGSize(width: 0, height: -2.2),
+            blur: 4.8,
+            color: CGColor(colorSpace: space, components: [0, 0, 0, 0.28])!
+        )
+        context.setFillColor(red: 0.90, green: 0.91, blue: 0.94, alpha: 1.0)
+        context.addPath(backgroundPath)
         context.fillPath()
-        context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.18)
-        context.setLineWidth(0.7)
-        context.addPath(background)
+        context.restoreGState()
+
+        // Silver-white vertical gradient background
+        context.saveGState()
+        context.addPath(backgroundPath)
+        context.clip()
+        let topWhite: CGFloat = highlighted ? 1.00 : 0.97
+        let bottomRed: CGFloat = highlighted ? 0.89 : 0.84
+        let bottomGreen: CGFloat = highlighted ? 0.91 : 0.86
+        let bottomBlue: CGFloat = highlighted ? 0.95 : 0.90
+        let bgColors = [
+            CGColor(colorSpace: space, components: [topWhite, topWhite, min(1, topWhite + 0.01), 1.0])!,
+            CGColor(colorSpace: space, components: [bottomRed, bottomGreen, bottomBlue, 1.0])!
+        ] as CFArray
+        if let gradient = CGGradient(colorsSpace: space, colors: bgColors, locations: [0, 1]) {
+            context.drawLinearGradient(
+                gradient,
+                start: CGPoint(x: box.midX, y: box.maxY),
+                end: CGPoint(x: box.midX, y: box.minY),
+                options: []
+            )
+        }
+        context.restoreGState()
+
+        // Crisp specular rim
+        let rimRect = box.insetBy(dx: 0.85, dy: 0.85)
+        let rimPath = CGPath(roundedRect: rimRect, cornerWidth: cornerRadius - 0.85, cornerHeight: cornerRadius - 0.85, transform: nil)
+        context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.85)
+        context.setLineWidth(1.7)
+        context.addPath(rimPath)
         context.strokePath()
 
-        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-        context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 1)
-        context.setLineWidth(1.35)
-        for row in 0..<2 {
-            for column in 0..<2 {
-                let tile = CGRect(x: 5.45 + 9.3 * CGFloat(column), y: 5.45 + 9.3 * CGFloat(row),
-                    width: 6.8, height: 6.8)
-                let outlined = row == 1 && column == 1
-                let rect = outlined ? tile.insetBy(dx: 0.675, dy: 0.675) : tile
-                let radius: CGFloat = outlined ? 1.125 : 1.8
-                context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
-                if outlined { context.strokePath() }
-                else { context.fillPath() }
+        // 3x3 pastel-vibrant Launchpad tiles
+        let palette: [(CGFloat, CGFloat, CGFloat)] = [
+            (0.16, 0.56, 0.98), (0.22, 0.78, 0.48), (1.00, 0.62, 0.16),
+            (0.96, 0.34, 0.38), (0.60, 0.40, 0.96), (0.98, 0.78, 0.16),
+            (0.18, 0.72, 0.84), (0.94, 0.36, 0.68), (0.36, 0.44, 0.94)
+        ]
+        let cell: CGFloat = 19.5
+        let gap: CGFloat = 7.0
+        let total = cell * 3 + gap * 2
+        let startX = box.midX - total / 2
+        let startY = box.midY - total / 2
+        for row in 0..<3 {
+            for col in 0..<3 {
+                let x = startX + CGFloat(col) * (cell + gap)
+                let y = startY + CGFloat(2 - row) * (cell + gap)
+                let tileRect = CGRect(x: x, y: y, width: cell, height: cell)
+                let tilePath = CGPath(roundedRect: tileRect, cornerWidth: 5.4, cornerHeight: 5.4, transform: nil)
+                let (r, g, b) = palette[row * 3 + col]
+                context.saveGState()
+                context.setShadow(
+                    offset: CGSize(width: 0, height: -1.2),
+                    blur: 2.4,
+                    color: CGColor(colorSpace: space, components: [0, 0, 0, 0.16])!
+                )
+                context.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+                context.addPath(tilePath)
+                context.fillPath()
+                context.restoreGState()
             }
         }
         return context.makeImage()
@@ -3463,7 +3749,7 @@ private struct ApplicationsGridIcon: View, Equatable {
 }
 
 private struct RecentApplicationDockView: View {
-    @AppStorage(RecentAppHoverBehavior.settingsKey) private var hoverBehavior = RecentAppHoverBehavior.nameBubble.rawValue
+    private let hoverBehavior = RecentAppHoverBehavior.nameBubble.rawValue
     @ObservedObject var settings: SettingsStore
     @ObservedObject var popoverState: RecentAppPopoverState
     let sizeScale: CGFloat
@@ -3484,36 +3770,15 @@ private struct RecentApplicationDockView: View {
     var contextMenuActions: () -> [FavoriteShelfMenuAction] = { [] }
     var onContextMenuVisibilityChanged: (Bool) -> Void = { _ in }
     @State private var isButtonHovered = false
-    @State private var hoveredApplicationID: String?
     @State private var hoverDismissTask: DispatchWorkItem?
-    @State private var draggedPinID: String?
-    @State private var searchQuery = ""
-    @State private var installedApplications: [FavoriteApp]?
-    @State private var searchFocusRequest: UUID?
     @State private var keepsListOpenForSearch = false
     @State private var capturedWaveMotion = MinimalIconMotion()
-
-    private static let applicationsFolder = URL(fileURLWithPath: "/Applications", isDirectory: true)
-    private static let applicationsFolderIcon = NSWorkspace.shared.icon(forFile: applicationsFolder.path)
-
-    private var normalizedQuery: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private var matchingApplications: [FavoriteApp] {
-        return (installedApplications ?? []).filter {
-            $0.applicationName.localizedStandardContains(normalizedQuery)
-                || URL(fileURLWithPath: $0.bundlePath ?? "").deletingPathExtension().lastPathComponent
-                    .localizedStandardContains(normalizedQuery)
-        }
-    }
 
     private func openList() {
         hoverDismissTask?.cancel()
         guard !popoverState.isPresented else { return }
         capturedWaveMotion = waveController?.currentMotion(at: waveSlot) ?? motion
-        searchQuery = ""
-        installedApplications = nil
         popoverState.isPresented = true
-        hoveredApplicationID = nil
     }
 
     private func scheduleHoverDismissal() {
@@ -3548,13 +3813,14 @@ private struct RecentApplicationDockView: View {
                     } else {
                         openList()
                         keepsListOpenForSearch = true
-                        searchFocusRequest = UUID()
+                        popoverState.searchFocusRequest = UUID()
                     }
                 } label: {
                     let iconContent = ApplicationsGridIcon(highlighted: (extendsHitToBottom ? showsInlineNameHint : isButtonHovered)
                         || popoverState.isPresented)
                         .equatable()
-                        .frame(width: 27 * sizeScale, height: 27 * sizeScale)
+                        .frame(width: FavoriteMagnificationLayout.iconSize * sizeScale,
+                               height: FavoriteMagnificationLayout.iconSize * sizeScale)
                         .blur(radius: blurredByFavorites ? 7 * sizeScale : 0)
                         .opacity(blurredByFavorites ? 0.38 : 1)
                         .animation(.easeOut(duration: 0.14), value: blurredByFavorites)
@@ -3614,7 +3880,7 @@ private struct RecentApplicationDockView: View {
                         } else {
                             openList()
                             keepsListOpenForSearch = true
-                            searchFocusRequest = UUID()
+                            popoverState.searchFocusRequest = UUID()
                         }
                     }
                     .onChange(of: popoverState.externalHovered) { hovered in
@@ -3627,76 +3893,29 @@ private struct RecentApplicationDockView: View {
                     }
             }
         }
-        .floatingBubbleWindow(isPresented: $popoverState.isPresented,
+        .floatingBubbleWindow(
+            isPresented: $popoverState.isPresented,
             anchorOffset: resolvedAnchorOffset,
             anchorSize: resolvedAnchorSize,
-            locksPositionWhileVisible: true) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        RecentApplicationSearchField(query: $searchQuery, focusRequest: searchFocusRequest)
-                    }
-                    .font(.system(size: 14))
-                    .padding(.horizontal, 9)
-                    .frame(height: 34)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    Button {
-                        popoverState.isPresented = false
-                        NSWorkspace.shared.open(Self.applicationsFolder)
-                    } label: {
-                        Image(nsImage: Self.applicationsFolderIcon)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 21, height: 21)
-                            .frame(width: 32, height: 28)
-                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .dockMenuFocusAppearance()
-                    .help("在 Finder 中打开应用程序文件夹")
-                    .accessibilityLabel("打开应用程序文件夹")
-                }
-                Divider().padding(.vertical, 6)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        if normalizedQuery.isEmpty {
-                            appSection("置顶", applications: settings.appGroupPins, empty: "暂无置顶 App", showsPin: true)
-                            Divider().padding(.vertical, 3)
-                            appSection("最近打开", applications: recentUnpinnedApplications,
-                                empty: "暂无最近打开的 App", canRemoveRecentRecord: true)
-                        } else {
-                            appSection("所有 App · 搜索结果", applications: matchingApplications,
-                                empty: installedApplications == nil ? "正在读取 App…" : "没有匹配的 App")
-                        }
-                    }
-                    .padding(.trailing, 14)
-                }
-                .frame(height: 440)
-                let rowCount = normalizedQuery.isEmpty
-                    ? settings.appGroupPins.count + recentUnpinnedApplications.count : matchingApplications.count
-                Label("滚动查看更多", systemImage: "chevron.down")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .opacity(rowCount > (normalizedQuery.isEmpty ? 9 : 10) ? 1 : 0)
-                    .accessibilityHidden(rowCount <= (normalizedQuery.isEmpty ? 9 : 10))
-            }
-            .frame(width: 315)
-            .padding(12)
-            .background {
-                TaskbarPointerHoverTracker { hovered in
+            locksPositionWhileVisible: true,
+            staticRootWhilePresented: true,
+            estimatedContentSize: CGSize(width: 339, height: 535)
+        ) {
+            RecentApplicationsPopoverContentView(
+                settings: settings,
+                popoverState: popoverState,
+                onOpen: onOpen,
+                onQuit: onQuit,
+                onFavorite: onFavorite,
+                onUnfavorite: onUnfavorite,
+                onPointerHoverChanged: { hovered in
                     if hovered { hoverDismissTask?.cancel() }
                     else { scheduleHoverDismissal() }
                 }
-            }
+            )
         }
-        .task(id: popoverState.isPresented) {
-            guard popoverState.isPresented else { return }
-            let catalog = await Task.detached(priority: .userInitiated) { InstalledApplicationCatalog.load() }.value
-            guard !Task.isCancelled else { return }
-            installedApplications = catalog
+        .onAppear {
+            InstalledApplicationCatalog.prewarmIfNeeded()
         }
         .onChange(of: hoverBehavior) { _ in
             hoverDismissTask?.cancel()
@@ -3710,20 +3929,177 @@ private struct RecentApplicationDockView: View {
         .onChange(of: popoverState.isPresented) { isShowing in
             onPopoverVisibilityChanged(isShowing)
             if !isShowing {
-                searchFocusRequest = nil
+                popoverState.searchFocusRequest = nil
                 keepsListOpenForSearch = false
-                hoveredApplicationID = nil
+            }
+        }
+    }
+}
+
+private struct RecentApplicationsPopoverContentView: View {
+    @ObservedObject var settings: SettingsStore
+    @ObservedObject var popoverState: RecentAppPopoverState
+    let onOpen: (FavoriteApp) -> Void
+    let onQuit: (FavoriteApp) -> Void
+    let onFavorite: (FavoriteApp) -> Bool
+    let onUnfavorite: (FavoriteApp) -> Void
+    let onPointerHoverChanged: (Bool) -> Void
+
+    @State private var searchQuery = ""
+    @State private var hoveredApplicationID: String?
+    @State private var draggedPinID: String?
+    @State private var catalogSnapshot: InstalledApplicationCatalog.Snapshot? = InstalledApplicationCatalog.cachedSnapshotIfValid()
+        ?? InstalledApplicationCatalog.latestCachedSnapshot()
+    @State private var newAppAckRevision = 0
+
+    private static let applicationsFolder = URL(fileURLWithPath: "/Applications", isDirectory: true)
+    private static let applicationsFolderIcon = NSWorkspace.shared.icon(forFile: applicationsFolder.path)
+
+    private var normalizedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        let query = normalizedQuery
+        let favoriteIDs = Set(settings.favoriteApps.map(\.id))
+        let pinnedApps = settings.appGroupPins
+        let pinnedIDs = Set(pinnedApps.map(\.id))
+        let runningIDs = popoverState.runningApplicationIDs
+        let excludedIDs = favoriteIDs.union(pinnedIDs)
+        _ = newAppAckRevision
+
+        let newApps: [FavoriteApp] = (catalogSnapshot?.newlyInstalled ?? []).compactMap { entry in
+            let id = entry.app.id
+            guard !excludedIDs.contains(id), !runningIDs.contains(id) else { return nil }
+            guard NewlyInstalledAppStore.isEligible(id, addedDate: entry.addedDate) else { return nil }
+            return entry.app
+        }
+        let newIDs = Set(newApps.map(\.id))
+        let recentUnpinned: [FavoriteApp] = query.isEmpty ? (
+            newApps + RecentAppDisplayPolicy.visible(
+                from: settings.recentAppsByClosingTime,
+                excluding: { excludedIDs.contains($0.id) || newIDs.contains($0.id) }
+            )
+        ) : []
+
+        let matching: [FavoriteApp] = query.isEmpty ? [] : {
+            guard let snapshot = catalogSnapshot else { return [] }
+            let stems = snapshot.bundleStemsByID
+            return snapshot.applications.filter { app in
+                app.applicationName.localizedStandardContains(query)
+                    || (stems[app.id]?.localizedStandardContains(query) ?? false)
+            }
+        }()
+
+        let rowCount = query.isEmpty ? (pinnedApps.count + recentUnpinned.count) : matching.count
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                FloatingBubbleSearchBar(
+                    placeholder: "搜索所有应用程序",
+                    query: $searchQuery,
+                    focusRequest: popoverState.searchFocusRequest,
+                    fontSize: 13.5,
+                    height: 32
+                )
+                Button {
+                    popoverState.isPresented = false
+                    NSWorkspace.shared.open(Self.applicationsFolder)
+                } label: {
+                    Image(nsImage: Self.applicationsFolderIcon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 21, height: 21)
+                        .frame(width: 32, height: 32)
+                        .floatingBubbleControlWell(cornerRadius: 8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .dockMenuFocusAppearance()
+                .help("在 Finder 中打开应用程序文件夹")
+                .accessibilityLabel("打开应用程序文件夹")
+            }
+            DockNativeMenuSeparator(horizontalInset: 0, totalHeight: 13)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    if query.isEmpty {
+                        appSection(
+                            "置顶",
+                            applications: pinnedApps,
+                            empty: "暂无置顶 App",
+                            showsPin: true,
+                            canRemoveRecentRecord: false,
+                            runningIDs: runningIDs,
+                            pinnedIDs: pinnedIDs,
+                            favoriteIDs: favoriteIDs,
+                            newIDs: newIDs
+                        )
+                        DockNativeMenuSeparator(horizontalInset: 0, totalHeight: 7)
+                        appSection(
+                            "最近打开",
+                            applications: recentUnpinned,
+                            empty: "暂无最近打开的 App",
+                            showsPin: false,
+                            canRemoveRecentRecord: true,
+                            runningIDs: runningIDs,
+                            pinnedIDs: pinnedIDs,
+                            favoriteIDs: favoriteIDs,
+                            newIDs: newIDs
+                        )
+                    } else {
+                        appSection(
+                            "所有 App · 搜索结果",
+                            applications: matching,
+                            empty: catalogSnapshot == nil ? "正在读取 App…" : "没有匹配的 App",
+                            showsPin: false,
+                            canRemoveRecentRecord: false,
+                            runningIDs: runningIDs,
+                            pinnedIDs: pinnedIDs,
+                            favoriteIDs: favoriteIDs,
+                            newIDs: newIDs
+                        )
+                    }
+                }
+                .padding(.trailing, 14)
+            }
+            .frame(height: 440)
+            Label("滚动查看更多", systemImage: "chevron.down")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .opacity(rowCount > (query.isEmpty ? 9 : 10) ? 1 : 0)
+                .accessibilityHidden(rowCount <= (query.isEmpty ? 9 : 10))
+        }
+        .frame(width: 315)
+        .padding(12)
+        .background {
+            TaskbarPointerHoverTracker(onHover: onPointerHoverChanged)
+        }
+        .task {
+            let existingPinsAndRecents = settings.appGroupPins + settings.recentAppsByClosingTime
+            FavoriteApplicationIcon.prewarmThumbnails(for: existingPinsAndRecents, size: 30)
+            if InstalledApplicationCatalog.cachedSnapshotIfValid() == nil {
+                let fresh = await Task.detached(priority: .userInitiated) {
+                    InstalledApplicationCatalog.loadSnapshot()
+                }.value
+                guard !Task.isCancelled else { return }
+                catalogSnapshot = fresh
             }
         }
     }
 
-    private var recentUnpinnedApplications: [FavoriteApp] {
-        let excluded = Set(settings.favoriteApps.map(\.id) + settings.appGroupPins.map(\.id))
-        return RecentAppDisplayPolicy.visible(from: settings.recentAppsByClosingTime, excluding: { excluded.contains($0.id) })
-    }
-
-    private func appSection(_ title: String, applications: [FavoriteApp], empty: String,
-                            showsPin: Bool = false, canRemoveRecentRecord: Bool = false) -> some View {
+    @ViewBuilder
+    private func appSection(
+        _ title: String,
+        applications: [FavoriteApp],
+        empty: String,
+        showsPin: Bool,
+        canRemoveRecentRecord: Bool,
+        runningIDs: Set<String>,
+        pinnedIDs: Set<String>,
+        favoriteIDs: Set<String>,
+        newIDs: Set<String>
+    ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
                 Text(title)
@@ -3744,8 +4120,59 @@ private struct RecentApplicationDockView: View {
                     .padding(.vertical, 4)
             } else {
                 ForEach(applications) { application in
+                    let row = RecentApplicationListRowView(
+                        application: application,
+                        highlighted: hoveredApplicationID == application.id,
+                        running: runningIDs.contains(application.id),
+                        pinned: pinnedIDs.contains(application.id),
+                        favorited: favoriteIDs.contains(application.id),
+                        isNew: canRemoveRecentRecord && newIDs.contains(application.id),
+                        canRemoveRecentRecord: canRemoveRecentRecord,
+                        onHoverChanged: { isHovered in
+                            if isHovered {
+                                if hoveredApplicationID != application.id {
+                                    hoveredApplicationID = application.id
+                                }
+                            } else if hoveredApplicationID == application.id {
+                                hoveredApplicationID = nil
+                            }
+                        },
+                        onSelect: {
+                            hoveredApplicationID = nil
+                            popoverState.isPresented = false
+                            if canRemoveRecentRecord && newIDs.contains(application.id) {
+                                NewlyInstalledAppStore.recordOpen(application.id)
+                                newAppAckRevision += 1
+                            }
+                            onOpen(application)
+                        },
+                        onToggleFavorite: {
+                            if favoriteIDs.contains(application.id) {
+                                onUnfavorite(application)
+                            } else {
+                                _ = onFavorite(application)
+                            }
+                        },
+                        onTogglePin: {
+                            settings.toggleAppGroupPin(application)
+                        },
+                        onQuit: {
+                            onQuit(application)
+                        },
+                        onRemoveRecent: {
+                            guard !popoverState.runningApplicationIDs.contains(application.id) else { return }
+                            hoveredApplicationID = nil
+                            if canRemoveRecentRecord && newIDs.contains(application.id) {
+                                NewlyInstalledAppStore.dismiss(application.id)
+                                newAppAckRevision += 1
+                            }
+                            settings.removeRecentApp(id: application.id)
+                        }
+                    )
+                    .equatable()
+
                     if showsPin {
-                        appRow(application, canRemoveRecentRecord: false)
+                        row
                             .onDrag {
                                 draggedPinID = application.id
                                 return NSItemProvider(object: application.id as NSString)
@@ -3757,24 +4184,42 @@ private struct RecentApplicationDockView: View {
                                 return true
                             }
                     } else {
-                        appRow(application, canRemoveRecentRecord: canRemoveRecentRecord)
+                        row
                     }
                 }
             }
         }
     }
+}
 
-    private func appRow(_ application: FavoriteApp, canRemoveRecentRecord: Bool) -> some View {
-        let running = popoverState.runningApplicationIDs.contains(application.id)
-        let highlighted = hoveredApplicationID == application.id
-        let pinned = settings.appGroupPins.contains { $0.id == application.id }
-        let favorited = settings.isFavorite(application.id)
-        return HStack(spacing: 4) {
-            Button {
-                hoveredApplicationID = nil
-                popoverState.isPresented = false
-                onOpen(application)
-            } label: {
+private struct RecentApplicationListRowView: View, Equatable {
+    let application: FavoriteApp
+    let highlighted: Bool
+    let running: Bool
+    let pinned: Bool
+    let favorited: Bool
+    let isNew: Bool
+    let canRemoveRecentRecord: Bool
+    let onHoverChanged: (Bool) -> Void
+    let onSelect: () -> Void
+    let onToggleFavorite: () -> Void
+    let onTogglePin: () -> Void
+    let onQuit: () -> Void
+    let onRemoveRecent: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.application == rhs.application
+            && lhs.highlighted == rhs.highlighted
+            && lhs.running == rhs.running
+            && lhs.pinned == rhs.pinned
+            && lhs.favorited == rhs.favorited
+            && lhs.isNew == rhs.isNew
+            && lhs.canRemoveRecentRecord == rhs.canRemoveRecentRecord
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
                 HStack(spacing: 7) {
                     HStack(spacing: 3) {
                         Circle()
@@ -3782,12 +4227,29 @@ private struct RecentApplicationDockView: View {
                             .frame(width: 4, height: 4)
                             .opacity(running ? 1 : 0)
                             .accessibilityHidden(true)
-                        FavoriteApplicationIcon(favorite: application)
-                            .frame(width: 30, height: 30)
+                        FavoriteApplicationIcon(favorite: application, size: 30, useThumbnail: true)
+                            .equatable()
                     }
-                    Text(application.applicationName)
-                        .font(.system(size: 14))
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(application.applicationName)
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                        if isNew {
+                            Text("新")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(highlighted ? Color.white : Color(nsColor: .systemRed))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    Capsule().fill(
+                                        highlighted
+                                            ? Color.white.opacity(0.24)
+                                            : Color(nsColor: .systemRed).opacity(0.14)
+                                    )
+                                )
+                                .fixedSize()
+                        }
+                    }
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(highlighted ? Color.white : Color.primary)
@@ -3798,49 +4260,49 @@ private struct RecentApplicationDockView: View {
             .accessibilityValue(running ? "正在运行" : "未运行")
             .dockMenuFocusAppearance()
 
-            HStack(spacing: 3) {
-                rowAction(symbol: favorited ? "star.fill" : "star",
-                    label: favorited ? "从任务栏收藏移除 \(application.applicationName)"
-                        : "加入任务栏收藏 \(application.applicationName)") {
-                    if favorited { onUnfavorite(application) }
-                    else { _ = onFavorite(application) }
-                }
-                rowAction(symbol: pinned ? "pin.fill" : "pin",
-                    label: pinned ? "取消置顶 \(application.applicationName)"
-                        : "在应用程序列表中置顶 \(application.applicationName)") {
-                    settings.toggleAppGroupPin(application)
-                }
-                if running {
-                    rowAction(symbol: "xmark.circle.fill", label: "退出 \(application.applicationName)") {
-                        onQuit(application)
+            if highlighted {
+                HStack(spacing: 3) {
+                    rowAction(
+                        symbol: favorited ? "star.fill" : "star",
+                        label: favorited
+                            ? "从任务栏收藏移除 \(application.applicationName)"
+                            : "加入任务栏收藏 \(application.applicationName)",
+                        action: onToggleFavorite
+                    )
+                    rowAction(
+                        symbol: pinned ? "pin.fill" : "pin",
+                        label: pinned
+                            ? "取消置顶 \(application.applicationName)"
+                            : "在应用程序列表中置顶 \(application.applicationName)",
+                        action: onTogglePin
+                    )
+                    if running {
+                        rowAction(
+                            symbol: "xmark.circle.fill",
+                            label: "退出 \(application.applicationName)",
+                            action: onQuit
+                        )
+                    } else if canRemoveRecentRecord {
+                        rowAction(
+                            symbol: "minus.circle",
+                            label: "从列表中移除 \(application.applicationName)",
+                            action: onRemoveRecent
+                        )
                     }
-                } else if canRemoveRecentRecord {
-                    rowAction(symbol: "trash", label: "移除 \(application.applicationName) 的最近打开记录") {
-                        guard !popoverState.runningApplicationIDs.contains(application.id) else { return }
-                        hoveredApplicationID = nil
-                        settings.removeRecentApp(id: application.id)
-                    }
                 }
+                .foregroundStyle(Color.white)
             }
-            .foregroundStyle(highlighted ? Color.white : Color.primary)
-            .opacity(highlighted ? 1 : 0)
-            .allowsHitTesting(highlighted)
-            .accessibilityHidden(!highlighted)
         }
         .padding(.horizontal, 5)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            if highlighted { RoundedRectangle(cornerRadius: 6).fill(Color.accentColor) }
-        }
-        .contentShape(Rectangle())
-        .onHover { isHovered in
-            if isHovered {
-                hoveredApplicationID = application.id
-            } else if hoveredApplicationID == application.id {
-                hoveredApplicationID = nil
+            if highlighted {
+                RoundedRectangle(cornerRadius: 6).fill(Color.accentColor)
             }
         }
+        .contentShape(Rectangle())
+        .onHover(perform: onHoverChanged)
     }
 
     private func rowAction(symbol: String, label: String, action: @escaping () -> Void) -> some View {
@@ -3854,34 +4316,6 @@ private struct RecentApplicationDockView: View {
         .help(label)
         .accessibilityLabel(label)
         .dockMenuFocusAppearance()
-    }
-
-}
-
-private struct RecentApplicationSearchField: View {
-    @Binding var query: String
-    let focusRequest: UUID?
-    @FocusState private var isFocused: Bool
-
-    @ViewBuilder
-    var body: some View {
-        if #available(macOS 13, *) {
-            field.defaultFocus($isFocused, focusRequest != nil)
-        } else {
-            field
-        }
-    }
-
-    private var field: some View {
-        TextField("搜索所有应用程序", text: $query)
-            .textFieldStyle(.plain)
-            .focused($isFocused)
-            .task(id: focusRequest) {
-                guard focusRequest != nil else { return }
-                await Task.yield()
-                guard !Task.isCancelled else { return }
-                isFocused = true
-            }
     }
 }
 
@@ -4300,7 +4734,8 @@ private struct MinimalNameHintAnchor: NSViewRepresentable {
             panel.isReleasedWhenClosed = false
             panel.level = .popUpMenu
             panel.contentView = FloatingBubbleHintView(title: "", width: 28,
-                fontSize: SmallBubbleMetrics.fontSize, arrowX: 14)
+                fontSize: SmallBubbleMetrics.fontSize, arrowX: 14,
+                contentOutset: SmallBubbleMetrics.shadowOutset)
             return panel
         }()
 
@@ -4338,8 +4773,9 @@ private struct MinimalNameHintAnchor: NSViewRepresentable {
                 iconCenter: centerX,
                 horizontalBounds: (screenFrame.minX + 8)...max(screenFrame.minX + 8, screenFrame.maxX - 8)
             )
+            let pad = SmallBubbleMetrics.shadowOutset
             let frame = NSRect(x: placement.left, y: target.maxY + SmallBubbleMetrics.iconGap - topOffset,
-                width: width, height: height)
+                width: width, height: height).insetBy(dx: -pad, dy: -pad)
             let panel = Self.hint
             panel.appearance = parent.effectiveAppearance
             if let view = panel.contentView as? FloatingBubbleHintView {
@@ -4533,6 +4969,7 @@ private struct FavoriteDockView: View {
     @AppStorage(DeveloperDebugSettings.virtualIconExitFalloffKey) private var virtualIconExitFalloff = 2.0
     @AppStorage(DeveloperDebugSettings.virtualIconEnterWidthKey) private var virtualIconEnterWidth = 0.0
     @AppStorage(DeveloperDebugSettings.virtualIconEnterFalloffKey) private var virtualIconEnterFalloff = 2.0
+    @AppStorage(DeveloperDebugSettings.focusIndicatorEffectKey) private var focusIndicatorEffectRaw = FocusIndicatorEffect.mutedBlue.rawValue
     @AppStorage(FavoriteMagnificationLayout.iconGapKey) private var developerIconGap = Double(FavoriteMagnificationLayout.defaultIconGap)
 
     private var itemStep: CGFloat { FavoriteMagnificationLayout.itemStep * sizeScale }
@@ -5391,14 +5828,15 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             hoverLabelTextLayer.foregroundColor = NSColor(calibratedWhite: 0.08, alpha: 1).cgColor
             hoverLabelLayer.addSublayer(hoverLabelTextLayer)
             layer?.addSublayer(hoverLabelLayer)
-            lastSmallBubbleSignature = "\(SmallBubbleMetrics.fontSize)|\(SmallBubbleMetrics.iconGap)|\(FavoriteMagnificationLayout.iconGap)"
+            lastSmallBubbleSignature = "\(SmallBubbleMetrics.fontSize)|\(SmallBubbleMetrics.iconGap)|\(FavoriteMagnificationLayout.iconGap)|\(FocusIndicatorEffect.current.rawValue)"
             smallBubbleSettingsObserver = NotificationCenter.default.addObserver(
                 forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main
             ) { [weak self] _ in
                 guard let self else { return }
-                let sig = "\(SmallBubbleMetrics.fontSize)|\(SmallBubbleMetrics.iconGap)|\(FavoriteMagnificationLayout.iconGap)"
+                let sig = "\(SmallBubbleMetrics.fontSize)|\(SmallBubbleMetrics.iconGap)|\(FavoriteMagnificationLayout.iconGap)|\(FocusIndicatorEffect.current.rawValue)"
                 guard sig != self.lastSmallBubbleSignature else { return }
                 self.lastSmallBubbleSignature = sig
+                self.updateIndicatorColors()
                 self.updateLayers(animated: false)
             }
         }
@@ -6240,20 +6678,83 @@ private enum FavoriteFolderIcon {
 private struct FavoriteApplicationIcon: View, Equatable {
     let favorite: FavoriteApp
     var size: CGFloat = 26
-    private static let iconCache = NSCache<NSString, NSImage>()
+    var useThumbnail = false
+    private static let iconCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 256
+        return c
+    }()
+    private static let thumbnailCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 512
+        return c
+    }()
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.favorite.id == rhs.favorite.id
             && lhs.favorite.bundlePath == rhs.favorite.bundlePath
             && lhs.size == rhs.size
+            && lhs.useThumbnail == rhs.useThumbnail
     }
 
     var body: some View {
-        Image(nsImage: Self.image(for: favorite, date: Date()))
+        let now = Date()
+        let img = useThumbnail
+            ? Self.thumbnail(for: favorite, pointSize: size, date: now)
+            : Self.image(for: favorite, date: now)
+        Image(nsImage: img)
             .resizable()
             .renderingMode(.original)
             .interpolation(.high)
             .frame(width: size, height: size)
+    }
+
+    fileprivate static func prewarmThumbnails(for favorites: [FavoriteApp], size: CGFloat) {
+        guard !favorites.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let now = Date()
+            for app in favorites {
+                _ = thumbnail(for: app, pointSize: size, date: now)
+            }
+        }
+    }
+
+    fileprivate static func thumbnail(for favorite: FavoriteApp, pointSize: CGFloat, date: Date) -> NSImage {
+        let calendarKey = CalendarLiveIcon.isCalendar(favorite)
+            ? CalendarLiveIcon.dayKey(for: date) : ""
+        let px = max(16, Int((pointSize * 2).rounded()))
+        let thumbKey = "\(favorite.id)|\(favorite.bundlePath ?? "")|\(calendarKey)|\(px)" as NSString
+        if let cached = Self.thumbnailCache.object(forKey: thumbKey) { return cached }
+
+        let source = image(for: favorite, date: date)
+        let targetSize = NSSize(width: pointSize, height: pointSize)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: px,
+            height: px,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return source
+        }
+        ctx.interpolationQuality = .high
+        NSGraphicsContext.saveGraphicsState()
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.current = nsCtx
+        source.draw(
+            in: NSRect(x: 0, y: 0, width: CGFloat(px), height: CGFloat(px)),
+            from: .zero,
+            operation: .copy,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        guard let cgImage = ctx.makeImage() else { return source }
+        let rasterized = NSImage(cgImage: cgImage, size: targetSize)
+        Self.thumbnailCache.setObject(rasterized, forKey: thumbKey)
+        return rasterized
     }
 
     fileprivate static func image(for favorite: FavoriteApp, date: Date) -> NSImage {
@@ -6268,10 +6769,13 @@ private struct FavoriteApplicationIcon: View, Equatable {
         }
         let workspace = NSWorkspace.shared
         let icon: NSImage
-        if let bundleIdentifier = favorite.bundleIdentifier,
-           let url = workspace.urlForApplication(withBundleIdentifier: bundleIdentifier) {
+        if let bundlePath = favorite.bundlePath, !bundlePath.isEmpty,
+           FileManager.default.fileExists(atPath: bundlePath) {
+            icon = workspace.icon(forFile: bundlePath)
+        } else if let bundleIdentifier = favorite.bundleIdentifier,
+                  let url = workspace.urlForApplication(withBundleIdentifier: bundleIdentifier) {
             icon = workspace.icon(forFile: url.path)
-        } else if let bundlePath = favorite.bundlePath {
+        } else if let bundlePath = favorite.bundlePath, !bundlePath.isEmpty {
             icon = workspace.icon(forFile: bundlePath)
         } else {
             icon = NSImage(named: NSImage.applicationIconName)

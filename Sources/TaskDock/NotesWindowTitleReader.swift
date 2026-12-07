@@ -35,3 +35,68 @@ final class NotesWindowTitleReader {
         return visit(window, depth: 0)
     }
 }
+
+/// Reads the connected remote device name from UU远程's custom top-bar AX children
+/// (UU远程 leaves NSWindow.title empty on both its home and remote control windows).
+final class UURemoteWindowTitleReader {
+    private var cache: [Int: (name: String?, fetchedAt: Date)] = [:]
+    private let cacheTTL: TimeInterval = 8.0
+
+    func connectedDeviceName(in window: AXUIElement) -> String? {
+        let key = Int(CFHash(window))
+        let now = Date()
+        if let entry = cache[key], now.timeIntervalSince(entry.fetchedAt) < cacheTTL {
+            return entry.name
+        }
+        let result = readDeviceName(in: window)
+        cache[key] = (result, now)
+        if cache.count > 16 {
+            cache = cache.filter { now.timeIntervalSince($0.value.fetchedAt) < cacheTTL * 2 }
+        }
+        return result
+    }
+
+    private func readDeviceName(in window: AXUIElement) -> String? {
+        let deadline = Date().addingTimeInterval(0.025)
+        AXUIElementSetMessagingTimeout(window, 0.02)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &value) == .success,
+              let children = value as? [AXUIElement] else { return nil }
+
+        var hasControlMarker = false
+        var firstDeviceCandidate: String?
+        for child in children.prefix(12) {
+            guard Date() < deadline else { break }
+            AXUIElementSetMessagingTimeout(child, 0.015)
+            var roleRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
+                  let role = roleRef as? String else { continue }
+            if role == kAXImageRole {
+                if !hasControlMarker {
+                    var descRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(child, kAXDescriptionAttribute as CFString, &descRef) == .success,
+                       let desc = descRef as? String,
+                       desc.hasPrefix("control icon") || desc.contains("window tab plus") {
+                        hasControlMarker = true
+                    }
+                }
+            } else if role == kAXStaticTextRole, firstDeviceCandidate == nil {
+                var valRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(child, kAXValueAttribute as CFString, &valRef) == .success,
+                   let text = (valRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty,
+                   !text.contains("\n"),
+                   text != "控制中心",
+                   !text.hasPrefix("显示屏"),
+                   !text.lowercased().hasPrefix("display"),
+                   text.range(of: #"^\d{2}:\d{2}(:\d{2})?$"#, options: .regularExpression) == nil {
+                    firstDeviceCandidate = text
+                }
+            }
+            if hasControlMarker, let firstDeviceCandidate {
+                return firstDeviceCandidate
+            }
+        }
+        return hasControlMarker ? firstDeviceCandidate : nil
+    }
+}

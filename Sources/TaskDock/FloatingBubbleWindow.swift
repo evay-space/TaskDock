@@ -4,9 +4,14 @@ import SwiftUI
 extension View {
     func floatingBubbleWindow<Content: View>(isPresented: Binding<Bool>, anchorOffset: CGSize = .zero,
                                             anchorSize: CGSize? = nil, locksPositionWhileVisible: Bool = false,
-                                            @ViewBuilder content: () -> Content) -> some View {
-        background(LeadingArrowPopoverAnchor(isPresented: isPresented, content: AnyView(content()),
-            anchorOffset: anchorOffset, anchorSize: anchorSize, locksPositionWhileVisible: locksPositionWhileVisible))
+                                            staticRootWhilePresented: Bool = false,
+                                            estimatedContentSize: CGSize? = nil,
+                                            @ViewBuilder content: @escaping () -> Content) -> some View {
+        background(LeadingArrowPopoverAnchor(isPresented: isPresented, content: { AnyView(content()) },
+            anchorOffset: anchorOffset, anchorSize: anchorSize,
+            locksPositionWhileVisible: locksPositionWhileVisible,
+            staticRootWhilePresented: staticRootWhilePresented,
+            estimatedContentSize: estimatedContentSize))
     }
     func floatingBubbleContextMenu(actions: @autoclosure @escaping () -> [FavoriteShelfMenuAction],
                                    iconCenterX: CGFloat? = nil, onIconClick: (() -> Void)? = nil,
@@ -281,10 +286,12 @@ private struct FloatingBubbleContextAnchor: NSViewRepresentable {
 
 private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
     @Binding var isPresented: Bool
-    let content: AnyView
+    let content: () -> AnyView
     let anchorOffset: CGSize
     let anchorSize: CGSize?
     let locksPositionWhileVisible: Bool
+    var staticRootWhilePresented = false
+    var estimatedContentSize: CGSize? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> NSView { AnchorView(frame: .zero) }
@@ -293,10 +300,18 @@ private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
         coordinator.dismiss = { isPresented = false }
         coordinator.shouldShow = isPresented
         if isPresented {
+            if staticRootWhilePresented, coordinator.isShowingPanel {
+                return
+            }
+            let makeContent = content
+            let estimated = estimatedContentSize
             DispatchQueue.main.async { [weak view, weak coordinator] in
                 guard let view, let coordinator, coordinator.shouldShow, view.window != nil else { return }
-                coordinator.show(content, relativeTo: view, anchorOffset: anchorOffset, anchorSize: anchorSize,
-                    locksPositionWhileVisible: locksPositionWhileVisible)
+                if staticRootWhilePresented, coordinator.isShowingPanel {
+                    return
+                }
+                coordinator.show(makeContent(), relativeTo: view, anchorOffset: anchorOffset, anchorSize: anchorSize,
+                    locksPositionWhileVisible: locksPositionWhileVisible, estimatedContentSize: estimated)
             }
         } else { coordinator.close() }
     }
@@ -310,6 +325,7 @@ private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
         var dismiss: (() -> Void)?
         var shouldShow = false
         var didClose: (() -> Void)?
+        var isShowingPanel: Bool { panel != nil }
         private var panel: ArrowPanel?
         private var localMonitor: Any?
         private var globalMonitor: Any?
@@ -318,8 +334,60 @@ private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
         private var lockedTargetX: CGFloat?
         private var lockedAnchorMaxY: CGFloat?
         private var lockedWindowOrigin: CGPoint?
+        private var lastVisibleFrame: CGRect = .zero
+        private var lastMinWidth: CGFloat = 260
+        private var cachedContentSize: CGSize?
         private var measurementController: NSHostingController<AnyView>?
         private var parentMoveObserver: NSObjectProtocol?
+
+        private func wrappedSurface(arrowX: CGFloat, content: AnyView) -> AnyView {
+            AnyView(
+                FloatingBubbleSurface(arrowX: arrowX) { [weak self] in
+                    content.background(
+                        BubbleContentSizeTracker { size in
+                            self?.resizeToFitContent(size)
+                        }
+                    )
+                }
+            )
+        }
+
+        private func resizeToFitContent(_ contentSize: CGSize) {
+            guard shouldShow,
+                  contentSize.width > 1, contentSize.height > 1 else { return }
+            cachedContentSize = contentSize
+            guard let existing = panel,
+                  let container = existing.contentView as? FloatingBubbleFramedContentView,
+                  let lockedTargetX,
+                  let lockedAnchorMaxY else { return }
+            let visible = lastVisibleFrame.isEmpty
+                ? ((existing.screen ?? NSScreen.main)?.visibleFrame ?? existing.frame.insetBy(dx: -500, dy: -500))
+                : lastVisibleFrame
+            let pad = FloatingBubbleFramedContentView.shadowOutset
+            let width = max(lastMinWidth, min(contentSize.width, visible.width - 16))
+            let height = min(contentSize.height + 10, visible.height - 16)
+            let x = min(max(lockedTargetX - 30, visible.minX + 8), visible.maxX - width - 8)
+            let y = min(lockedAnchorMaxY + 14, visible.maxY - height - 8)
+            let nextArrowX = min(max(lockedTargetX - x, 18), width - 18)
+            let logicalFrame = NSRect(x: x, y: y, width: width, height: height)
+            let targetFrame = logicalFrame.insetBy(dx: -pad, dy: -pad)
+            let currentFrame = existing.frame
+            let frameChanged = abs(currentFrame.minX - targetFrame.minX) >= 0.5
+                || abs(currentFrame.minY - targetFrame.minY) >= 0.5
+                || abs(currentFrame.width - targetFrame.width) >= 0.5
+                || abs(currentFrame.height - targetFrame.height) >= 0.5
+            guard frameChanged else { return }
+            panelArrowX = nextArrowX
+            lockedWindowOrigin = targetFrame.origin
+            existing.setFrame(targetFrame, display: false)
+            container.resizeBubble(
+                bubbleSize: logicalFrame.size,
+                arrowX: nextArrowX,
+                showsArrow: true,
+                appearance: existing.effectiveAppearance
+            )
+            existing.displayIfNeeded()
+        }
 
         private func measureContent(_ content: AnyView, maxSize: CGSize) -> CGSize {
             if let controller = measurementController {
@@ -333,7 +401,7 @@ private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
 
         func show(_ content: AnyView, relativeTo anchor: NSView, iconCenterX: CGFloat? = nil,
                   anchorOffset: CGSize = .zero, anchorSize: CGSize? = nil, locksPositionWhileVisible: Bool = false,
-                  minWidth: CGFloat = 260) {
+                  minWidth: CGFloat = 260, estimatedContentSize: CGSize? = nil) {
             guard let parent = anchor.window, parent.isVisible, !parent.isMiniaturized,
                   !anchor.isHiddenOrHasHiddenAncestor else { close(); return }
             let restingRect = parent.convertToScreen(anchor.convert(anchor.bounds, to: nil))
@@ -342,34 +410,19 @@ private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
                 y: restingRect.midY + anchorOffset.height - size.height / 2,
                 width: size.width, height: size.height)
             let visible = (parent.screen ?? NSScreen.main)?.visibleFrame ?? rect.insetBy(dx: -500, dy: -500)
+            lastVisibleFrame = visible
+            lastMinWidth = minWidth
             let maxFitSize = CGSize(width: max(minWidth, visible.width - 16), height: max(200, visible.height - 16))
             let pad = FloatingBubbleFramedContentView.shadowOutset
             if locksPositionWhileVisible,
-               panelArrowX != nil,
-               let lockedTargetX,
-               let lockedAnchorMaxY,
+               let currentArrowX = panelArrowX,
+               lockedTargetX != nil,
+               lockedAnchorMaxY != nil,
                let existing = panel,
                let container = existing.contentView as? FloatingBubbleFramedContentView {
-                let fittingSize = measureContent(content, maxSize: maxFitSize)
-                let width = max(minWidth, min(fittingSize.width, visible.width - 16))
-                let height = fittingSize.height + 10
-                let x = min(max(lockedTargetX - 30, visible.minX + 8), visible.maxX - width - 8)
-                let y = min(lockedAnchorMaxY + 14, visible.maxY - height - 8)
-                let nextArrowX = min(max(lockedTargetX - x, 18), width - 18)
-                self.panelArrowX = nextArrowX
-                let logicalFrame = NSRect(x: x, y: y, width: width, height: height)
-                let targetFrame = logicalFrame.insetBy(dx: -pad, dy: -pad)
-                lockedWindowOrigin = targetFrame.origin
-                if existing.frame != targetFrame {
-                    existing.setFrame(targetFrame, display: false)
-                }
-                container.update(
-                    rootView: AnyView(FloatingBubbleSurface(arrowX: nextArrowX) { content }),
-                    bubbleSize: logicalFrame.size,
-                    arrowX: nextArrowX,
-                    showsArrow: true,
-                    appearance: existing.effectiveAppearance
-                )
+                // BubbleContentSizeTracker inside wrappedSurface already resizes the panel
+                // whenever content dimensions actually change; avoid offscreen double-layout.
+                container.hostingView.rootView = wrappedSurface(arrowX: currentArrowX, content: content)
                 existing.displayIfNeeded()
                 return
             }
@@ -379,7 +432,8 @@ private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
                     x: anchor.bounds.minX + min(max(offset, 0), anchor.bounds.width),
                     y: anchor.bounds.midY), to: nil)).x
             } ?? rect.midX
-            let fittingSize = measureContent(content, maxSize: maxFitSize)
+            let initialEstimate = estimatedContentSize.flatMap { _ in cachedContentSize ?? estimatedContentSize }
+            let fittingSize = initialEstimate ?? measureContent(content, maxSize: maxFitSize)
             let width = max(minWidth, min(fittingSize.width, visible.width - 16))
             let height = fittingSize.height + 10
             let x = min(max(targetX - 30, visible.minX + 8), visible.maxX - width - 8)
@@ -391,7 +445,7 @@ private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
             let logicalFrame = NSRect(x: x, y: y, width: width, height: height)
             let panelFrame = logicalFrame.insetBy(dx: -pad, dy: -pad)
             lockedWindowOrigin = panelFrame.origin
-            let root = AnyView(FloatingBubbleSurface(arrowX: arrowX) { content })
+            let root = wrappedSurface(arrowX: arrowX, content: content)
             if let existing = panel, let container = existing.contentView as? FloatingBubbleFramedContentView {
                 existing.appearance = NSApp.effectiveAppearance
                 existing.setFrame(panelFrame, display: false)
@@ -489,6 +543,24 @@ private final class ArrowPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { dismiss?() }
 }
 
+private struct BubbleContentSizeTracker: View {
+    let onSizeChange: (CGSize) -> Void
+
+    var body: some View {
+        GeometryReader { proxy in
+            Color.clear
+                .onAppear {
+                    let size = proxy.size
+                    DispatchQueue.main.async { onSizeChange(size) }
+                }
+                .onChange(of: proxy.size) { newSize in
+                    DispatchQueue.main.async { onSizeChange(newSize) }
+                }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 /// Same-window container that surrounds `NSHostingView` with a transparent `shadowOutset`
 /// margin and draws a multi-layer exterior shadow in the same `NSPanel`.
 /// Keeping the shadow inside the same window prevents `NSVisualEffectView(.behindWindow)`
@@ -540,13 +612,22 @@ final class FloatingBubbleFramedContentView: NSView {
         showsArrow: Bool,
         appearance: NSAppearance
     ) {
+        hostingView.rootView = rootView
+        resizeBubble(bubbleSize: bubbleSize, arrowX: arrowX, showsArrow: showsArrow, appearance: appearance)
+    }
+
+    func resizeBubble(
+        bubbleSize: CGSize,
+        arrowX: CGFloat,
+        showsArrow: Bool,
+        appearance: NSAppearance
+    ) {
         let pad = Self.shadowOutset
         let totalSize = CGSize(width: bubbleSize.width + pad * 2, height: bubbleSize.height + pad * 2)
         if frame.size != totalSize {
             frame = NSRect(origin: .zero, size: totalSize)
         }
         shadowView.frame = NSRect(origin: .zero, size: totalSize)
-        hostingView.rootView = rootView
         hostingView.frame = NSRect(x: pad, y: pad, width: bubbleSize.width, height: bubbleSize.height)
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         shadowView.configure(arrowX: arrowX, showsArrow: showsArrow, isDark: isDark)
@@ -652,7 +733,7 @@ struct FloatingBubbleSurface<Content: View>: View {
         return 1 - adjustment / 0.9
     }
     private var tintOpacity: Double {
-        let baseOpacity = colorScheme == .light ? (isSmall ? 0.16 : 0.18) : (isSmall ? 0.10 : 0.12)
+        let baseOpacity = colorScheme == .light ? (isSmall ? 0.24 : 0.18) : (isSmall ? 0.28 : 0.12)
         return baseOpacity * strengthFactor
     }
     private var luminanceLift: Double {
@@ -697,10 +778,131 @@ struct FloatingBubbleSurface<Content: View>: View {
             }
             .overlay(
                 shape.stroke(
-                    Color.black.opacity(colorScheme == .light ? 0.11 : 0.38),
-                    lineWidth: 0.5
+                    Color.black.opacity(colorScheme == .light ? (isSmall ? 0.22 : 0.14) : 0.38),
+                    lineWidth: (colorScheme == .light && isSmall) ? 0.75 : 0.5
                 )
             )
+    }
+}
+
+struct FloatingBubbleSearchBar: View {
+    let placeholder: String
+    @Binding var query: String
+    let focusRequest: UUID?
+    var fontSize: CGFloat = 13.5
+    var height: CGFloat = 32
+
+    @FocusState private var isFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: fontSize - 0.5, weight: .medium))
+                .foregroundStyle(Color.primary.opacity(colorScheme == .light ? 0.52 : 0.58))
+
+            searchInput
+
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: fontSize - 1.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .dockMenuFocusAppearance()
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .font(.system(size: fontSize))
+        .padding(.horizontal, 9)
+        .frame(height: height)
+        .background(
+            shape.fill(
+                colorScheme == .light
+                    ? Color.black.opacity(0.05)
+                    : Color.white.opacity(isFocused ? 0.10 : 0.08)
+            )
+        )
+        .overlay(
+            shape.strokeBorder(
+                colorScheme == .light
+                    ? Color.black.opacity(isFocused ? 0.22 : 0.16)
+                    : Color.white.opacity(isFocused ? 0.24 : 0.16),
+                lineWidth: 1
+            )
+        )
+        .contentShape(shape)
+        .onTapGesture {
+            isFocused = true
+        }
+    }
+
+    @ViewBuilder
+    private var searchInput: some View {
+        if #available(macOS 13, *) {
+            baseField.defaultFocus($isFocused, focusRequest != nil)
+        } else {
+            baseField
+        }
+    }
+
+    private var baseField: some View {
+        TextField("", text: $query)
+            .textFieldStyle(.plain)
+            .focused($isFocused)
+            .dockMenuFocusAppearance()
+            .accessibilityLabel(placeholder)
+            .overlay(alignment: .leading) {
+                if query.isEmpty {
+                    Text(placeholder)
+                        .foregroundStyle(Color.primary.opacity(colorScheme == .light ? 0.46 : 0.50))
+                        .lineLimit(1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .task(id: focusRequest) {
+                guard focusRequest != nil else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                isFocused = true
+            }
+    }
+}
+
+private struct FloatingBubbleControlWellModifier: ViewModifier {
+    var cornerRadius: CGFloat = 8
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(
+                shape.fill(
+                    colorScheme == .light
+                        ? Color.black.opacity(0.055)
+                        : Color.white.opacity(0.08)
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    colorScheme == .light
+                        ? Color.black.opacity(0.12)
+                        : Color.white.opacity(0.14),
+                    lineWidth: 0.75
+                )
+            )
+    }
+}
+
+extension View {
+    func floatingBubbleControlWell(cornerRadius: CGFloat = 8) -> some View {
+        modifier(FloatingBubbleControlWellModifier(cornerRadius: cornerRadius))
     }
 }
 
@@ -724,6 +926,7 @@ enum SmallBubbleMetrics {
     static var iconGap: CGFloat { _ = observer; return cachedIconGap }
     static let textVerticalPadding: CGFloat = 12
     static let tailHeight: CGFloat = 6
+    static let shadowOutset: CGFloat = 16
     static var height: CGFloat { fontSize + textVerticalPadding + tailHeight }
     static func width(for title: String, sizeScale: CGFloat) -> CGFloat {
         _ = observer
@@ -753,11 +956,35 @@ enum SmallBubbleMetrics {
     }
 }
 
-final class FloatingBubbleHintView: NSHostingView<AnyView> {
+final class FloatingBubbleHintView: NSView {
+    private let hostingView: NSHostingView<AnyView>
+    private let shadowView = SmallBubbleShadowView()
+    private let contentOutset: CGFloat
     private var previous: (String, CGFloat, CGFloat, CGFloat)?
     private var appearanceObserver: NSObjectProtocol?
-    required init(rootView: AnyView) {
-        super.init(rootView: rootView)
+    private var currentWidth: CGFloat = 28
+    private var currentHeight: CGFloat = SmallBubbleMetrics.height
+    private var currentArrowX: CGFloat = 14
+
+    init(title: String, width: CGFloat, fontSize: CGFloat, arrowX: CGFloat, contentOutset: CGFloat = 0) {
+        self.contentOutset = contentOutset
+        self.hostingView = NSHostingView(rootView: AnyView(EmptyView()))
+        if #available(macOS 13.0, *) {
+            hostingView.sizingOptions = []
+        }
+        let initialSize = CGSize(
+            width: width + contentOutset * 2,
+            height: SmallBubbleMetrics.height + contentOutset * 2
+        )
+        super.init(frame: NSRect(origin: .zero, size: initialSize))
+        wantsLayer = true
+        layer?.masksToBounds = false
+        shadowView.wantsLayer = true
+        shadowView.layer?.masksToBounds = false
+        // Place shadowView above hostingView (interior cleared via .clear blendMode)
+        // so NSHostingView neither clips the shadow nor blurs it via .behindWindow.
+        addSubview(hostingView)
+        addSubview(shadowView)
         followSystemAppearance()
         appearanceObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
@@ -765,32 +992,141 @@ final class FloatingBubbleHintView: NSHostingView<AnyView> {
         ) { [weak self] _ in
             DispatchQueue.main.async { self?.followSystemAppearance() }
         }
-    }
-    convenience init(title: String, width: CGFloat, fontSize: CGFloat, arrowX: CGFloat) {
-        self.init(rootView: AnyView(EmptyView()))
         update(title: title, width: width, fontSize: fontSize, arrowX: arrowX)
     }
+
     @MainActor required dynamic init?(coder: NSCoder) { nil }
+
     deinit {
         if let appearanceObserver {
             DistributedNotificationCenter.default().removeObserver(appearanceObserver)
         }
     }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    private func followSystemAppearance() {
-        appearance = NSApp.effectiveAppearance
+
+    override func layout() {
+        super.layout()
+        syncFrames()
     }
+
+    private func syncFrames() {
+        let pad = SmallBubbleMetrics.shadowOutset
+        let bubbleOrigin = CGPoint(x: contentOutset, y: contentOutset)
+        let bubbleFrame = NSRect(origin: bubbleOrigin, size: CGSize(width: currentWidth, height: currentHeight))
+        if hostingView.frame != bubbleFrame {
+            hostingView.frame = bubbleFrame
+        }
+        let shadowFrame = bubbleFrame.insetBy(dx: -pad, dy: -pad)
+        if shadowView.frame != shadowFrame {
+            shadowView.frame = shadowFrame
+        }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        shadowView.configure(
+            bubbleSize: bubbleFrame.size,
+            pad: pad,
+            arrowX: currentArrowX,
+            isDark: isDark
+        )
+    }
+
+    private func followSystemAppearance() {
+        let appAppearance = NSApp.effectiveAppearance
+        appearance = appAppearance
+        hostingView.appearance = appAppearance
+        let isDark = appAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        shadowView.configure(
+            bubbleSize: CGSize(width: currentWidth, height: currentHeight),
+            pad: SmallBubbleMetrics.shadowOutset,
+            arrowX: currentArrowX,
+            isDark: isDark
+        )
+    }
+
     func update(title: String, width: CGFloat, fontSize: CGFloat, arrowX: CGFloat) {
         let snappedArrowX = (arrowX * 2).rounded() / 2
+        let height = fontSize + SmallBubbleMetrics.textVerticalPadding + SmallBubbleMetrics.tailHeight
+        currentWidth = width
+        currentHeight = height
+        currentArrowX = snappedArrowX
+        followSystemAppearance()
+        syncFrames()
         if let previous, previous.0 == title, previous.1 == width,
            previous.2 == fontSize, previous.3 == snappedArrowX { return }
-        followSystemAppearance()
         previous = (title, width, fontSize, snappedArrowX)
-        rootView = AnyView(FloatingBubbleSurface(arrowX: snappedArrowX, isSmall: true) {
+        hostingView.rootView = AnyView(FloatingBubbleSurface(arrowX: snappedArrowX, isSmall: true) {
             Text(title).font(.system(size: fontSize, weight: .regular))
                 .foregroundStyle(Color.primary).lineLimit(1)
                 .frame(width: width, height: fontSize + SmallBubbleMetrics.textVerticalPadding)
         })
+    }
+
+    private final class SmallBubbleShadowView: NSView {
+        private var bubbleSize: CGSize = .zero
+        private var pad: CGFloat = SmallBubbleMetrics.shadowOutset
+        private var arrowX: CGFloat = 14
+        private var isDark = false
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func configure(bubbleSize: CGSize, pad: CGFloat, arrowX: CGFloat, isDark: Bool) {
+            guard self.bubbleSize != bubbleSize || self.pad != pad
+                    || self.arrowX != arrowX || self.isDark != isDark else { return }
+            self.bubbleSize = bubbleSize
+            self.pad = pad
+            self.arrowX = arrowX
+            self.isDark = isDark
+            needsDisplay = true
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard bubbleSize.width > 4, bubbleSize.height > 4,
+                  let ctx = NSGraphicsContext.current?.cgContext else { return }
+            let localPath = FloatingBubbleShape(arrowX: arrowX, isSmall: true, showsArrow: true)
+                .path(in: CGRect(origin: .zero, size: bubbleSize)).cgPath
+            var translate = CGAffineTransform(translationX: pad, y: pad)
+            guard let bubblePath = localPath.copy(using: &translate) else { return }
+
+            ctx.saveGState()
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+
+            // 1. Soft ambient elevation shadow
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -2.5),
+                blur: isDark ? 12 : 10,
+                color: NSColor(calibratedWhite: 0, alpha: isDark ? 0.44 : 0.20).cgColor
+            )
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.addPath(bubblePath)
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            // 2. Crisp perimeter contact shadow
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -0.6),
+                blur: 2.2,
+                color: NSColor(calibratedWhite: 0, alpha: isDark ? 0.36 : 0.16).cgColor
+            )
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.addPath(bubblePath)
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            // 3. Punch out interior + 1pt perimeter so FrostedView never blurs the shadow
+            //    and zero rectangular or anti-aliased fringe remains.
+            ctx.setBlendMode(.clear)
+            ctx.addPath(bubblePath)
+            ctx.fillPath()
+            ctx.setLineWidth(1.0)
+            ctx.addPath(bubblePath)
+            ctx.strokePath()
+
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        }
     }
 }
 

@@ -20,6 +20,10 @@ struct StandardLayoutAdjustmentPolicy {
         candidates = candidates.filter { ids.contains($0.key) }
     }
 
+    mutating func clearCandidates() {
+        candidates.removeAll()
+    }
+
     mutating func adjustment(id: String, frame: CGRect, proposed: CGRect?,
                              dragging: Bool, now: TimeInterval, settleDelay: TimeInterval) -> CGRect? {
         if dragging { candidates.removeValue(forKey: id); return nil }

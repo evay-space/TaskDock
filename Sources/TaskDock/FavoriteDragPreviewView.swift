@@ -32,8 +32,9 @@ final class FavoriteDragPreviewView: NSView {
     static func requiredSize(iconSize: CGFloat) -> NSSize {
         let font = NSFont.systemFont(ofSize: SmallBubbleMetrics.fontSize, weight: .regular)
         let textWidth = ceil(("移除收藏" as NSString).size(withAttributes: [.font: font]).width) + 28
-        return NSSize(width: max(140, iconSize + 16, textWidth + 16),
-                      height: iconSize + 16 + SmallBubbleMetrics.iconGap + SmallBubbleMetrics.height)
+        let pad = SmallBubbleMetrics.shadowOutset
+        return NSSize(width: max(140, iconSize + 16, textWidth + pad * 2),
+                      height: iconSize + 16 + SmallBubbleMetrics.iconGap + SmallBubbleMetrics.height + pad)
     }
 
     deinit {

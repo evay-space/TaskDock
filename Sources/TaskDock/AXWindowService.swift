@@ -25,6 +25,7 @@ final class AXWindowService {
     private var windowOrder: [String: Int] = [:]
     private var nextWindowOrder = 0
     private let notesTitleReader = NotesWindowTitleReader()
+    private let uuRemoteTitleReader = UURemoteWindowTitleReader()
     private var knownFinderDocumentWindows: [AXUIElement] = []
     private var hasEnumeratedFinderWindows = false
     private var windowEvidence: [String: MinimizedWindowEvidence] = [:]
@@ -85,7 +86,7 @@ final class AXWindowService {
             .filter {
                 $0.processIdentifier != excludingPID &&
                 !WindowFilterRules.shouldIgnoreApplication(bundleIdentifier: $0.bundleIdentifier) &&
-                $0.activationPolicy == .regular &&
+                ($0.activationPolicy == .regular || Self.isEligibleAccessoryApplication($0)) &&
                 (showHiddenApps || !$0.isHidden || taskbarHiddenPIDs.contains($0.processIdentifier))
             }
             .sorted {
@@ -97,13 +98,39 @@ final class AXWindowService {
         }
         let topmostWindow = frontmostPID.flatMap { topmostScreenWindow(for: $0) }
 
+        var cachedHiddenWindowPIDs: Set<pid_t>?
+        func hiddenPIDsWithRealCGWindows() -> Set<pid_t> {
+            if let cachedHiddenWindowPIDs { return cachedHiddenWindowPIDs }
+            let mainScreenHeight = NSScreen.screens.first?.frame.height ?? 1440
+            let list = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+            var pids = Set<pid_t>()
+            for info in list {
+                guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                      let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                      layer == 0,
+                      let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
+                      alpha > 0.01,
+                      let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                      let rect = CGRect(dictionaryRepresentation: boundsDict),
+                      rect.width >= 120, rect.height >= 80 else { continue }
+                let isAppKitDefaultBackingWindow = abs(rect.minX) < 1
+                    && abs(rect.width - 500) < 1
+                    && abs(rect.height - 500) < 1
+                    && abs(rect.minY - (mainScreenHeight - 500)) < 2
+                if isAppKitDefaultBackingWindow { continue }
+                pids.insert(ownerPID)
+            }
+            cachedHiddenWindowPIDs = pids
+            return pids
+        }
+
         for app in runningApps {
             let pid = app.processIdentifier
             let applicationName = app.localizedName ?? "Unknown App"
             let appKey = app.bundleIdentifier.map { $0 } ?? "name:\(applicationName)"
             if blacklistedAppKeys.contains(appKey) { continue }
             let axApp = AXUIElementCreateApplication(pid)
-            guard let values = copyAttribute(axApp, kAXWindowsAttribute) as? [AXUIElement] else { continue }
+            let values = (copyAttribute(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
             let focusedWindow = copyAttribute(axApp, kAXFocusedWindowAttribute)
             let mainWindow = copyAttribute(axApp, kAXMainWindowAttribute)
             let finderInventory = app.bundleIdentifier == "com.apple.finder" ? finderWindowInventory(values) : nil
@@ -113,8 +140,46 @@ final class AXWindowService {
                     $0,
                     bundleIdentifier: app.bundleIdentifier,
                     appKey: appKey,
+                    isAppHidden: app.isHidden,
                     blockedWindowRules: blockedWindowRules
                 )
+            }
+            if displayableWindows.isEmpty {
+                if showHiddenApps,
+                   app.isHidden,
+                   app.bundleIdentifier != "com.apple.finder",
+                   hiddenPIDsWithRealCGWindows().contains(pid) {
+                    let runtimeKey = "\(pid)-hidden-app"
+                    let stableOrder: Int
+                    if let existingOrder = windowOrder[runtimeKey] {
+                        stableOrder = existingOrder
+                    } else {
+                        stableOrder = nextWindowOrder
+                        nextWindowOrder += 1
+                        windowOrder[runtimeKey] = stableOrder
+                    }
+                    let hiddenPlaceholder = WindowModel(
+                        id: runtimeKey,
+                        nativeWindowID: runtimeKey,
+                        pid: pid,
+                        bundleIdentifier: app.bundleIdentifier,
+                        applicationName: applicationName,
+                        applicationIcon: app.icon,
+                        rawTitle: applicationName,
+                        title: applicationName,
+                        accessibilityRole: kAXWindowRole,
+                        accessibilitySubrole: kAXStandardWindowSubrole,
+                        isMinimized: taskbarHiddenPIDs.contains(pid),
+                        isFocused: false,
+                        isMain: true,
+                        axWindow: axApp,
+                        finderTab: nil,
+                        isTrashWindow: false
+                    )
+                    result.append(hiddenPlaceholder)
+                    _ = stableOrder
+                }
+                continue
             }
             if app.bundleIdentifier == "com.apple.finder", !knownFinderDocumentWindows.isEmpty {
                 hasEnumeratedFinderWindows = true
@@ -129,6 +194,8 @@ final class AXWindowService {
                 let title = (copyAttribute(axWindow, kAXTitleAttribute) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let selectedNoteTitle = app.bundleIdentifier == "com.apple.Notes"
                     ? notesTitleReader.title(in: axWindow) : nil
+                let uuRemoteDeviceName = app.bundleIdentifier == UURemoteWindowPolicy.bundleIdentifier
+                    ? uuRemoteTitleReader.connectedDeviceName(in: axWindow) : nil
                 let role = copyAttribute(axWindow, kAXRoleAttribute) as? String ?? ""
                 let subrole = copyAttribute(axWindow, kAXSubroleAttribute) as? String
 
@@ -139,7 +206,7 @@ final class AXWindowService {
                 let matchesTopmostWindow = topmostAXWindow.map { CFEqual($0, axWindow) } ?? false
                 let matchesAccessibilityWindow = mainWindow != nil ? matchesMainWindow : matchesFocusedWindow
                 let matchesActiveWindow = topmostAXWindow != nil ? matchesTopmostWindow : matchesAccessibilityWindow
-                let focused = pid == frontmostPID && !minimized && (matchesActiveWindow || (topmostAXWindow == nil && mainWindow == nil && focusedWindow == nil && main))
+                let focused = pid == frontmostPID && !app.isHidden && !minimized && (matchesActiveWindow || (topmostAXWindow == nil && mainWindow == nil && focusedWindow == nil && main))
                 let runtimeKey = "\(pid)-\(CFHash(axWindow))"
                 let stableOrder: Int
                 if let existingOrder = windowOrder[runtimeKey] {
@@ -186,7 +253,7 @@ final class AXWindowService {
                         rawTitle: itemTitle,
                         title: entry.isTrash ? "废纸篓" : WindowDisplayTitle.resolve(rawTitle: itemTitle,
                             applicationName: applicationName, bundleIdentifier: app.bundleIdentifier,
-                            selectedNoteTitle: selectedNoteTitle),
+                            selectedNoteTitle: selectedNoteTitle, uuRemoteDeviceName: uuRemoteDeviceName),
                         accessibilityRole: role,
                         accessibilitySubrole: subrole,
                         isMinimized: minimized || (app.isHidden && taskbarHiddenPIDs.contains(pid)),
@@ -273,17 +340,49 @@ final class AXWindowService {
         guard let app = NSRunningApplication(processIdentifier: window.pid) else { return false }
         let requestID = UUID()
         activationRequestID = requestID
-        if app.isHidden { app.unhide() }
+        let wasAppHidden = app.isHidden
+        if wasAppHidden { app.unhide() }
         let axApp = AXUIElementCreateApplication(window.pid)
+        let alreadyFrontmost = !wasAppHidden && NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid
+
         // Pressing a different Finder tab also restores its minimized host.
         // Restoring the previously selected tab first can display it briefly.
         if let tab = window.finderTab, !isFinderTabSelected(tab), selectFinderTab(tab) {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
-                && !app.activate(options: [.activateIgnoringOtherApps]) {
+            if !alreadyFrontmost && !app.activate(options: [.activateIgnoringOtherApps]) {
                 _ = setAttribute(axApp, kAXFrontmostAttribute, value: true as CFBoolean)
             }
             recentActivation = (window.id, Date())
             return true
+        }
+
+        // Fast path for non-Finder-tab windows: bring the app to the front immediately
+        // before doing any AX IPC (matches native macOS Dock frame-0 latency).
+        if window.finderTab == nil {
+            var activatedThroughWorkspace = alreadyFrontmost
+            if !alreadyFrontmost && !window.isMinimized {
+                activatedThroughWorkspace = app.activate(options: [.activateIgnoringOtherApps])
+            }
+            let liveMinimized = copyAttribute(window.axWindow, kAXMinimizedAttribute) as? Bool
+            if let liveMinimized {
+                let restored = liveMinimized
+                    ? setAttribute(window.axWindow, kAXMinimizedAttribute, value: false as CFBoolean)
+                    : false
+                if !activatedThroughWorkspace {
+                    activatedThroughWorkspace = app.activate(options: [.activateIgnoringOtherApps])
+                }
+                let activatedThroughAccessibility = activatedThroughWorkspace
+                    ? false : setAttribute(axApp, kAXFrontmostAttribute, value: true as CFBoolean)
+                let promoted = performAction(window.axWindow, kAXRaiseAction)
+                    || setAttribute(window.axWindow, kAXMainAttribute, value: true as CFBoolean)
+                let activated = restored || activatedThroughWorkspace || activatedThroughAccessibility || promoted
+                if activated { recentActivation = (window.id, Date()) }
+                return activated
+            }
+        }
+
+        // Slow fallback (Finder tabs or stale AXUIElement handle): resolve current window from kAXWindowsAttribute.
+        if !alreadyFrontmost && !window.isMinimized {
+            _ = app.activate(options: [.activateIgnoringOtherApps])
         }
         let displayableWindows = (copyAttribute(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? [])
             .filter { shouldIncludeWindow($0, bundleIdentifier: window.bundleIdentifier) }
@@ -294,7 +393,6 @@ final class AXWindowService {
         let wasMinimized = (copyAttribute(currentWindow, kAXMinimizedAttribute) as? Bool) ?? window.isMinimized
         let restored = wasMinimized
             ? setAttribute(currentWindow, kAXMinimizedAttribute, value: false as CFBoolean) : false
-        let alreadyFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid
         let activatedThroughWorkspace = alreadyFrontmost || app.activate(options: [.activateIgnoringOtherApps])
         let activatedThroughAccessibility = activatedThroughWorkspace
             ? false : setAttribute(axApp, kAXFrontmostAttribute, value: true as CFBoolean)
@@ -338,10 +436,14 @@ final class AXWindowService {
 
     @discardableResult
     func toggle(_ window: WindowModel) -> Bool {
+        let isHidden = NSRunningApplication(processIdentifier: window.pid)?.isHidden == true
+        let isFrontmost = !isHidden && NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid
+        guard isFrontmost else {
+            return activate(window)
+        }
         let isMinimized = (copyAttribute(window.axWindow, kAXMinimizedAttribute) as? Bool) ?? window.isMinimized
         let wasRecentlyActivated = recentActivation.map {
-            $0.windowID == window.id && Date().timeIntervalSince($0.date) < 0.8 &&
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid
+            $0.windowID == window.id && Date().timeIntervalSince($0.date) < 0.8
         } ?? false
         if !isMinimized && (wasRecentlyActivated || isCurrentlyFocused(window)) {
             activationRequestID = UUID()
@@ -539,82 +641,150 @@ final class AXWindowService {
         }
     }
 
-    func hasVisibleOverlap(_ windows: [WindowModel], panelFrame: CGRect,
-                           desktopTop: CGFloat) -> Bool {
-        windows.contains { window in
-            guard !window.isMinimized,
-                  NSRunningApplication(processIdentifier: window.pid)?.isHidden == false,
-                  (copyAttribute(window.axWindow, "AXFullScreen") as? Bool) != true,
-                  let frame = windowFrame(window.axWindow) else { return false }
-            return StandardLayoutAdjustmentPolicy.overlapsPanel(window: frame,
-                panel: panelFrame, desktopTop: desktopTop)
+    private func hasPotentialScreenOverlap(panelFrame: CGRect, desktopTop: CGFloat, selfPID: pid_t) -> Bool {
+        let panelCG = CGRect(
+            x: panelFrame.minX,
+            y: desktopTop - panelFrame.maxY,
+            width: panelFrame.width,
+            height: panelFrame.height
+        )
+        guard panelCG.width > 1, panelCG.height > 1,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return true
         }
+        for info in list {
+            guard (info[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != selfPID,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                  let rawBounds = info[kCGWindowBounds as String] as? NSDictionary else { continue }
+            var winRect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(rawBounds, &winRect) else { continue }
+            let overlap = winRect.intersection(panelCG)
+            if !overlap.isNull && overlap.width > 1 && overlap.height > 1 {
+                return true
+            }
+        }
+        return false
     }
 
-    func adjustStandardLayoutsOnce(_ windows: [WindowModel], panelFrame: CGRect,
-                                   screenFrame: CGRect, visibleFrame: CGRect, desktopTop: CGFloat,
-                                   manual: Bool = false) {
+    func evaluateOverlapAndAdjust(
+        _ windows: [WindowModel],
+        panelFrame: CGRect,
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        desktopTop: CGFloat,
+        shouldAdjust: Bool,
+        manual: Bool = false
+    ) -> Bool {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        if !manual && !hasPotentialScreenOverlap(panelFrame: panelFrame, desktopTop: desktopTop, selfPID: selfPID) {
+            standardLayoutPolicy.clearCandidates()
+            return false
+        }
         let ids = Set(windows.map(\.nativeWindowID))
         standardLayoutPolicy.retain(ids)
         standardAdjustedFrames = standardAdjustedFrames.filter { ids.contains($0.key) }
+        let hiddenPIDs = Set(
+            NSWorkspace.shared.runningApplications
+                .filter(\.isHidden)
+                .map(\.processIdentifier)
+        )
+        var anyOverlap = false
         var seen = Set<CFHashCode>()
+        let allOverlaps = manual || StandardLayoutAvoidanceSettings.avoidsAllOverlaps
+        let isDragging = NSEvent.pressedMouseButtons != 0
+        let now = Date.timeIntervalSinceReferenceDate
+        let settleDelay = StandardLayoutAvoidanceSettings.settleDelay
+        let overflowLimit = StandardLayoutAvoidanceSettings.bottomOverflowLimit
+
         for window in windows where !window.isMinimized {
             guard seen.insert(CFHash(window.axWindow)).inserted,
+                  !hiddenPIDs.contains(window.pid),
+                  (copyAttribute(window.axWindow, "AXFullScreen") as? Bool) != true,
                   let current = windowFrame(window.axWindow) else { continue }
-            let allOverlaps = manual || StandardLayoutAvoidanceSettings.avoidsAllOverlaps
+
+            if !anyOverlap && StandardLayoutAdjustmentPolicy.overlapsPanel(
+                window: current, panel: panelFrame, desktopTop: desktopTop
+            ) {
+                anyOverlap = true
+            }
+            guard shouldAdjust else { continue }
+
             let eligible = (allOverlaps || window.isFocused)
                 && (window.accessibilitySubrole == kAXStandardWindowSubrole || (window.accessibilitySubrole ?? "").isEmpty)
-                && NSRunningApplication(processIdentifier: window.pid)?.isHidden == false
-                && (copyAttribute(window.axWindow, "AXFullScreen") as? Bool) != true
             let proposed: CGRect?
-            if !eligible { proposed = nil }
-            else if allOverlaps {
-                proposed = StandardLayoutAdjustmentPolicy.overlappingTarget(window: current,
-                    screen: screenFrame, visible: visibleFrame, panel: panelFrame,
-                    desktopTop: desktopTop, bottomOverflowLimit: StandardLayoutAvoidanceSettings.bottomOverflowLimit)
+            if !eligible {
+                proposed = nil
+            } else if allOverlaps {
+                proposed = StandardLayoutAdjustmentPolicy.overlappingTarget(
+                    window: current, screen: screenFrame, visible: visibleFrame,
+                    panel: panelFrame, desktopTop: desktopTop, bottomOverflowLimit: overflowLimit
+                )
             } else {
-                proposed = StandardLayoutAdjustmentPolicy.target(window: current,
-                    screen: screenFrame, visible: visibleFrame, panel: panelFrame, desktopTop: desktopTop)
+                proposed = StandardLayoutAdjustmentPolicy.target(
+                    window: current, screen: screenFrame, visible: visibleFrame,
+                    panel: panelFrame, desktopTop: desktopTop
+                )
             }
             let target: CGRect?
             if manual {
-                target = NSEvent.pressedMouseButtons == 0 ? proposed : nil
+                target = !isDragging ? proposed : nil
             } else {
-                target = standardLayoutPolicy.adjustment(id: window.nativeWindowID,
-                    frame: current, proposed: proposed, dragging: NSEvent.pressedMouseButtons != 0,
-                    now: Date.timeIntervalSinceReferenceDate,
-                    settleDelay: StandardLayoutAvoidanceSettings.settleDelay)
+                target = standardLayoutPolicy.adjustment(
+                    id: window.nativeWindowID, frame: current, proposed: proposed,
+                    dragging: isDragging, now: now, settleDelay: settleDelay
+                )
             }
             guard let target else { continue }
             var settable: DarwinBoolean = false
             let attribute = current.size == target.size ? kAXPositionAttribute : kAXSizeAttribute
-            guard AXUIElementIsAttributeSettable(window.axWindow, attribute as CFString,
-                &settable) == .success, settable.boolValue else { continue }
+            guard AXUIElementIsAttributeSettable(window.axWindow, attribute as CFString, &settable) == .success,
+                  settable.boolValue else { continue }
             if StandardLayoutAvoidanceSettings.isAnimated {
                 let id = window.nativeWindowID
                 let token = UUID()
-                standardAdjustedFrames[id] = ReservedWindowFrame(window: window.axWindow,
-                    original: current, applied: current)
+                standardAdjustedFrames[id] = ReservedWindowFrame(
+                    window: window.axWindow, original: current, applied: current
+                )
                 activeStandardRetractions[id] = token
-                advanceStandardRetraction(id: id, token: token, start: current, target: target,
+                advanceStandardRetraction(
+                    id: id, token: token, start: current, target: target,
                     startedAt: ProcessInfo.processInfo.systemUptime,
                     duration: WindowAvoidanceAnimationSettings.animationDuration,
-                    manual: manual)
+                    manual: manual
+                )
                 continue
             }
             if setWindowFrame(window.axWindow, frame: target) {
                 standardAdjustedFrames[window.nativeWindowID] = ReservedWindowFrame(
-                    window: window.axWindow, original: current, applied: target)
+                    window: window.axWindow, original: current, applied: target
+                )
                 if let applied = windowFrame(window.axWindow),
                    StandardLayoutAdjustmentPolicy.same(applied, target) {
-                    standardLayoutPolicy.accepted(id: window.nativeWindowID,
-                        now: Date.timeIntervalSinceReferenceDate)
+                    standardLayoutPolicy.accepted(id: window.nativeWindowID, now: now)
                 }
             } else {
-                standardLayoutPolicy.failed(id: window.nativeWindowID,
-                    now: Date.timeIntervalSinceReferenceDate)
+                standardLayoutPolicy.failed(id: window.nativeWindowID, now: now)
             }
         }
+        return anyOverlap
+    }
+
+    private func isWithinRetractionRange(_ current: CGRect, start: CGRect, target: CGRect,
+                                         tolerance: CGFloat = 8) -> Bool {
+        let minX = min(start.minX, target.minX) - tolerance
+        let maxX = max(start.minX, target.minX) + tolerance
+        let minY = min(start.minY, target.minY) - tolerance
+        let maxY = max(start.minY, target.minY) + tolerance
+        let minW = min(start.width, target.width) - tolerance
+        let maxW = max(start.width, target.width) + tolerance
+        let minH = min(start.height, target.height) - tolerance
+        let maxH = max(start.height, target.height) + tolerance
+        return current.minX >= minX && current.minX <= maxX
+            && current.minY >= minY && current.minY <= maxY
+            && current.width >= minW && current.width <= maxW
+            && current.height >= minH && current.height <= maxH
     }
 
     private func advanceStandardRetraction(id: String, token: UUID, start: CGRect,
@@ -626,26 +796,37 @@ final class AXWindowService {
               NSEvent.pressedMouseButtons == 0,
               var reservation = standardAdjustedFrames[id],
               let current = windowFrame(reservation.window),
-              StandardLayoutAdjustmentPolicy.same(current, reservation.applied) else {
+              isWithinRetractionRange(current, start: start, target: target) else {
             activeStandardRetractions.removeValue(forKey: id)
             standardLayoutPolicy.failed(id: id, now: Date.timeIntervalSinceReferenceDate)
             return
         }
         let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
         let progress = WindowAvoidanceAnimationGeometry.animationProgress(elapsed: elapsed, duration: duration)
-        let next = WindowAvoidanceAnimationGeometry.animationFrame(from: start, to: target, progress: progress)
-        guard setWindowFrame(reservation.window, frame: next),
-              let applied = windowFrame(reservation.window),
-              StandardLayoutAdjustmentPolicy.same(applied, next) else {
+        let next = progress < 1
+            ? WindowAvoidanceAnimationGeometry.animationFrame(from: start, to: target, progress: progress)
+            : target
+        if !setWindowFrame(reservation.window, frame: next) {
+            // Fallback: jump directly to target if an intermediate animation step fails.
             activeStandardRetractions.removeValue(forKey: id)
-            standardLayoutPolicy.failed(id: id, now: Date.timeIntervalSinceReferenceDate)
+            if setWindowFrame(reservation.window, frame: target) {
+                reservation.applied = windowFrame(reservation.window) ?? target
+                standardAdjustedFrames[id] = reservation
+                if StandardLayoutAdjustmentPolicy.same(reservation.applied, target) {
+                    standardLayoutPolicy.accepted(id: id, now: Date.timeIntervalSinceReferenceDate)
+                }
+            } else {
+                standardLayoutPolicy.failed(id: id, now: Date.timeIntervalSinceReferenceDate)
+            }
             return
         }
-        reservation.applied = applied
+        reservation.applied = windowFrame(reservation.window) ?? next
         standardAdjustedFrames[id] = reservation
         guard progress < 1 else {
             activeStandardRetractions.removeValue(forKey: id)
-            standardLayoutPolicy.accepted(id: id, now: Date.timeIntervalSinceReferenceDate)
+            if StandardLayoutAdjustmentPolicy.same(reservation.applied, target) {
+                standardLayoutPolicy.accepted(id: id, now: Date.timeIntervalSinceReferenceDate)
+            }
             return
         }
         let delay = WindowAvoidanceAnimationGeometry.nextAnimationDelay(
@@ -755,17 +936,18 @@ final class AXWindowService {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid else { return false }
         if let tab = window.finderTab, !isFinderTabSelected(tab) { return false }
         let axApp = AXUIElementCreateApplication(window.pid)
+        if let focusedWindow = copyAttribute(axApp, kAXFocusedWindowAttribute) {
+            return CFEqual(focusedWindow, window.axWindow)
+        }
+        if let mainWindow = copyAttribute(axApp, kAXMainWindowAttribute) {
+            return CFEqual(mainWindow, window.axWindow)
+        }
         if let values = copyAttribute(axApp, kAXWindowsAttribute) as? [AXUIElement],
            let topmostWindow = topmostScreenWindow(for: window.pid),
            let resolvedWindow = matchingWindow(for: topmostWindow, among: values.filter {
                shouldIncludeWindow($0, bundleIdentifier: window.bundleIdentifier)
            }) {
             return CFEqual(resolvedWindow, window.axWindow)
-        }
-        if let mainWindow = copyAttribute(axApp, kAXMainWindowAttribute),
-           CFEqual(mainWindow, window.axWindow) { return true }
-        if let focusedWindow = copyAttribute(axApp, kAXFocusedWindowAttribute) {
-            return CFEqual(focusedWindow, window.axWindow)
         }
         return window.isMain
     }
@@ -900,10 +1082,24 @@ final class AXWindowService {
         return performAction(tab, kAXPressAction)
     }
 
+    private static func isEligibleAccessoryApplication(_ app: NSRunningApplication) -> Bool {
+        guard app.activationPolicy == .accessory else { return false }
+        if let bundleID = app.bundleIdentifier, bundleID.hasPrefix("com.apple.") {
+            return false
+        }
+        guard let path = app.bundleURL?.path,
+              path.lowercased().hasSuffix(".app"),
+              !path.contains(".app/") else {
+            return false
+        }
+        return true
+    }
+
     private func shouldIncludeWindow(
         _ window: AXUIElement,
         bundleIdentifier: String?,
         appKey: String? = nil,
+        isAppHidden: Bool = false,
         blockedWindowRules: [BlockedWindowRule] = []
     ) -> Bool {
         let title = (copyAttribute(window, kAXTitleAttribute) as? String)?
@@ -929,10 +1125,12 @@ final class AXWindowService {
         }
         if WindowFilterRules.shouldIgnoreWindow(subrole: subrole) { return false }
 
-        // Finder can change a normal window's accessibility subrole to AXDialog
-        // after it is minimized. Keep that minimized document window visible in
-        // TaskDock without weakening dialog filtering for Finder's live popups.
+        // Finder (and AppKit apps in general) can change a normal window's
+        // accessibility subrole to AXDialog after it is minimized or hidden (Cmd+H).
+        // Keep that document window visible in TaskDock without weakening dialog
+        // filtering for live on-screen popups.
         let isMinimized = hasMinimizedEvidence(window)
+        let isMinimizedOrHidden = isMinimized || isAppHidden
         let key = evidenceKey(window)
         if let key, windowEvidence[key]?.destroyed == true { return false }
         if subrole == kAXStandardWindowSubrole,
@@ -944,7 +1142,7 @@ final class AXWindowService {
            WindowFilterRules.shouldIgnoreFinderWindow(
                title: title,
                subrole: subrole,
-               isMinimized: isMinimized
+               isMinimized: isMinimizedOrHidden
            ) {
             return false
         }
@@ -956,10 +1154,10 @@ final class AXWindowService {
                 if !wasKnownDocument { knownFinderDocumentWindows.append(window) }
                 return true
             }
-            if isMinimized {
-                // Finder may expose a second AXDialog record only after minimizing.
+            if isMinimizedOrHidden {
+                // Finder may expose a second AXDialog record only after minimizing/hiding.
                 // Keep a dialog only when it is the same previously seen folder window.
-                // Bootstrap already minimized folders once on startup; subsequent
+                // Bootstrap already minimized/hidden folders once on startup; subsequent
                 // refreshes must not introduce newly appearing dialog records.
                 if !hasEnumeratedFinderWindows && !wasKnownDocument {
                     knownFinderDocumentWindows.append(window)
@@ -974,6 +1172,7 @@ final class AXWindowService {
             title: title,
             subrole: subrole,
             isMinimized: isMinimized,
+            isAppHidden: isAppHidden,
             isModal: isModal,
             wasKnownDocument: wasKnownDocument
         ) {

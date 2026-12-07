@@ -21,7 +21,7 @@ enum StandardLayoutAvoidanceSettings {
         return value.isFinite ? min(500, max(0, value)) : 48
     }
     static let allOverlapsKey = "taskdock.allOverlappingWindowsAvoidanceV1"
-    static var avoidsAllOverlaps: Bool { UserDefaults.standard.bool(forKey: allOverlapsKey) }
+    static var avoidsAllOverlaps: Bool { true }
     static let animatedKey = "taskdock.standardLayoutAnimatedV1"
     static var isAnimated: Bool { UserDefaults.standard.bool(forKey: animatedKey) }
     static let delayKey = "taskdock.standardLayoutSettleDelayV1"
@@ -42,13 +42,11 @@ struct StandardLayoutAvoidanceSettingsView: View {
     @AppStorage(StandardLayoutAvoidanceSettings.delayKey) private var delay = 0.35
     @AppStorage(StandardLayoutAvoidanceSettings.itemDarkeningDelayKey) private var itemDarkeningDelay = 0.0
     @AppStorage(StandardLayoutAvoidanceSettings.overflowLimitKey) private var overflowLimit = 48.0
-    @AppStorage(StandardLayoutAvoidanceSettings.allOverlapsKey) private var allOverlaps = false
     @AppStorage(StandardLayoutAvoidanceSettings.animatedKey) private var animated = false
     @AppStorage(WindowAvoidanceAnimationSettings.animationDurationKey) private var duration = WindowAvoidanceAnimationSettings.defaultAnimationDuration
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("窗口避让", isOn: $enabled)
-            Text("可见窗口与任务栏持续重叠达到下方设定时间后，任务项底色临时加深；重叠消失后立即恢复。自动避让默认只调整当前焦点的最大化／半屏窗口。长按 Option 0.6 秒可手动处理一次全部重叠窗口，即使自动避让已关闭。")
+            Text("总开关与收边动画开关已移至「通用 → 窗口避让」，此处仅保留细调参数。")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Text("任务项加深延迟")
@@ -57,18 +55,12 @@ struct StandardLayoutAvoidanceSettingsView: View {
                 Text(String(format: "%.2f 秒", itemDarkeningDelay))
                     .monospacedDigit().frame(width: 72, alignment: .trailing)
             }
-            Toggle("所有重叠窗口避让", isOn: $allOverlaps)
-                .disabled(!enabled)
-            Text("小窗口向上移动，大窗口收底边。底边出屏超过阈值时不移动窗口。沿用下方动画和等待时间。")
-                .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Text("底边出屏阈值")
                 ReleaseTunedSlider(value: $overflowLimit, in: 0...500, defaultValue: 48)
                     .accessibilityLabel("窗口底边出屏阈值")
                 Text("\(Int(overflowLimit.rounded())) pt").monospacedDigit().frame(width: 60, alignment: .trailing)
-            }.disabled(!enabled || !allOverlaps)
-            Toggle("收边动画过渡", isOn: $animated)
-                .disabled(!enabled)
+            }.disabled(!enabled)
             if animated {
                 HStack {
                     Text("动画时长")

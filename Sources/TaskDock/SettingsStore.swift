@@ -16,41 +16,24 @@ enum MinimalShortcutTarget {
     }
 }
 
-enum TaskItemHighlightStyle: String, CaseIterable, Identifiable {
-    case systemAccent
-    case white
-
-    var id: String { rawValue }
-    var label: String { self == .systemAccent ? "系统强调色" : "白色" }
-}
-
 enum TaskDockLayoutMode: String, CaseIterable, Identifiable {
     case taskbar
     case minimal
-    case dockCompanion
 
-    var isTaskbar: Bool { self != .dockCompanion }
+    var isTaskbar: Bool { true }
     var id: String { rawValue }
     var label: String {
         switch self {
         case .minimal: return "Dock模式"
         case .taskbar: return "Win10模式"
-        case .dockCompanion: return "Dock 融合"
         }
     }
     var systemImage: String {
         switch self {
         case .minimal: return "rectangle.compress.vertical"
         case .taskbar: return "rectangle.bottomthird.inset.filled"
-        case .dockCompanion: return "dock.rectangle"
         }
     }
-}
-
-enum DockCompanionAppSide: Equatable {
-    case left
-    case right
-    case hidden
 }
 
 enum TaskbarToggleModifier: String, CaseIterable, Identifiable {
@@ -84,14 +67,12 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var transparencyByMode: [TaskDockLayoutMode: Double] { didSet { save() } }
     @Published private(set) var hiddenAppsByMode: [TaskDockLayoutMode: Bool] { didSet { save() } }
     @Published private(set) var finderTabsByMode: [TaskDockLayoutMode: Bool] { didSet { save() } }
-    @Published var taskItemHighlightStyle: TaskItemHighlightStyle { didSet { save() } }
     @Published var layoutMode: TaskDockLayoutMode { didSet { save() } }
     var showHiddenApps: Bool { showsHiddenApps(in: layoutMode) }
     var finderTabsAsWindows: Bool { showsFinderTabsAsWindows(in: layoutMode) }
     var nonSelectedItemTransparency: Double { transparency(in: layoutMode) }
     @Published var activeTaskbarShortcutIndices: Set<Int> = []
     @Published var activeFavoriteShortcutIndices: Set<Int> = []
-    @Published var dockCompanionHeight: CGFloat = 39
     @Published var taskbarHeight: CGFloat {
         didSet { defaults.set(Double(taskbarHeight), forKey: taskbarHeightKey) }
     }
@@ -109,15 +90,6 @@ final class SettingsStore: ObservableObject {
         didSet { favoriteMagnificationEnabled = favoriteMagnificationScale > 1.001; save() }
     }
     @Published var taskbarCollapseSameAppWindows: Bool { didSet { save() } }
-    @Published private(set) var dockCompanionLeftAppKeys: Set<String> { didSet { save() } }
-    @Published private(set) var dockCompanionRightAppKeys: Set<String> { didSet { save() } }
-    @Published private(set) var dockCompanionRightAppsCustomized: Bool { didSet { save() } }
-    @Published private(set) var dockCompanionAddedApps: [FavoriteApp] { didSet { save() } }
-    @Published var dockCompanionMinimumWindowCount: Int { didSet { save() } }
-    @Published var dockCompanionCollapseThreshold: Int { didSet { save() } }
-    @Published var dockCompanionShowsRecentWindows: Bool { didSet { save() } }
-    @Published var dockCompanionShowsBottomBar: Bool { didSet { save() } }
-    @Published var dockCompanionOverlayEnabled: Bool { didSet { save() } }
     @Published var toggleModifier: TaskbarToggleModifier { didSet { save() } }
     @Published private(set) var appOrder: [String] { didSet { save() } }
     @Published private(set) var minimalAppOrder: [String] {
@@ -154,7 +126,6 @@ final class SettingsStore: ObservableObject {
     private let blacklistKey = "taskdock.blacklistedAppKeys"
     private let blockedWindowRulesKey = "taskdock.blockedWindowRules"
     private let blacklistResetKey = "taskdock.blacklistResetForTopSettingsV1"
-    private let taskItemHighlightStyleKey = "taskdock.taskItemHighlightStyle"
     private let layoutModeKey = "taskdock.layoutMode"
     // Keep the existing preference key so prior slider adjustments are preserved.
     private let taskbarSideInsetKey = "taskdock.taskbarLeadingInset"
@@ -166,15 +137,6 @@ final class SettingsStore: ObservableObject {
     private let favoriteMagnificationEnabledKey = "taskdock.favoriteMagnificationEnabled"
     private let favoriteMagnificationScaleKey = "taskdock.favoriteMagnificationScale"
     private let taskbarCollapseSameAppWindowsKey = "taskdock.taskbarCollapseSameAppWindows"
-    private let dockCompanionLeftAppKeysKey = "taskdock.dockCompanionLeftAppKeys"
-    private let dockCompanionRightAppKeysKey = "taskdock.dockCompanionRightAppKeys"
-    private let dockCompanionRightAppsCustomizedKey = "taskdock.dockCompanionRightAppsCustomized"
-    private let dockCompanionAddedAppsKey = "taskdock.dockCompanionAddedApps"
-    private let dockCompanionMinimumWindowCountKey = "taskdock.dockCompanionMinimumWindowCount"
-    private let dockCompanionCollapseThresholdKey = "taskdock.dockCompanionCollapseThreshold"
-    private let dockCompanionShowsRecentWindowsKey = "taskdock.dockCompanionShowsRecentWindows"
-    private let dockCompanionShowsBottomBarKey = "taskdock.dockCompanionShowsBottomBar"
-    private let dockCompanionOverlayEnabledKey = "taskdock.dockCompanionOverlayEnabled"
     private let toggleModifierKey = "taskdock.toggleModifier"
     private let appOrderKey = "taskdock.appOrder"
     private let minimalAppOrderKey = "taskdock.minimalAppOrder"
@@ -215,9 +177,6 @@ final class SettingsStore: ObservableObject {
         finderTabsByMode = Dictionary(uniqueKeysWithValues: TaskDockLayoutMode.allCases.map { mode in
             (mode, loadedPreferences[mode]!.finderTabsAsWindows)
         })
-        taskItemHighlightStyle = TaskItemHighlightStyle(
-            rawValue: defaults.string(forKey: taskItemHighlightStyleKey) ?? "white"
-        ) ?? .white
         let storedLayoutMode = defaults.string(forKey: layoutModeKey)
         let resolvedLayoutMode = TaskDockLayoutMode(rawValue: storedLayoutMode ?? "taskbar") ?? .taskbar
         layoutMode = resolvedLayoutMode
@@ -247,23 +206,6 @@ final class SettingsStore: ObservableObject {
         favoriteMagnificationScale = savedMagnificationScale.isFinite
             ? min(max(CGFloat(savedMagnificationScale), 1.0), 2.4) : 2.0
         taskbarCollapseSameAppWindows = defaults.bool(forKey: taskbarCollapseSameAppWindowsKey)
-        dockCompanionLeftAppKeys = Set(defaults.stringArray(forKey: dockCompanionLeftAppKeysKey) ?? ["com.apple.finder"])
-        dockCompanionRightAppKeys = Set(defaults.stringArray(forKey: dockCompanionRightAppKeysKey) ?? [])
-        dockCompanionRightAppsCustomized = defaults.bool(forKey: dockCompanionRightAppsCustomizedKey)
-        if let data = defaults.data(forKey: dockCompanionAddedAppsKey),
-           let decoded = try? JSONDecoder().decode([FavoriteApp].self, from: data) {
-            var seenIDs = Set<String>()
-            dockCompanionAddedApps = decoded.filter { seenIDs.insert($0.id).inserted }
-        } else {
-            dockCompanionAddedApps = []
-        }
-        let savedMinimumWindowCount = defaults.object(forKey: dockCompanionMinimumWindowCountKey) as? Int ?? 2
-        dockCompanionMinimumWindowCount = min(max(savedMinimumWindowCount, 1), 20)
-        let savedCollapseThreshold = defaults.object(forKey: dockCompanionCollapseThresholdKey) as? Int ?? 3
-        dockCompanionCollapseThreshold = min(max(savedCollapseThreshold, 2), 20)
-        dockCompanionShowsRecentWindows = defaults.object(forKey: dockCompanionShowsRecentWindowsKey) as? Bool ?? true
-        dockCompanionShowsBottomBar = defaults.object(forKey: dockCompanionShowsBottomBarKey) as? Bool ?? true
-        dockCompanionOverlayEnabled = defaults.object(forKey: dockCompanionOverlayEnabledKey) as? Bool ?? false
         toggleModifier = TaskbarToggleModifier(rawValue: defaults.string(forKey: toggleModifierKey) ?? "option") ?? .option
         var seenAppKeys = Set<String>()
         appOrder = (defaults.stringArray(forKey: appOrderKey) ?? []).filter {
@@ -495,6 +437,7 @@ final class SettingsStore: ObservableObject {
     func recordRecentApp(_ app: FavoriteApp, openedAt: Date = Date()) {
         let timestamp = openedAt.timeIntervalSince1970
         if let prior = recentAppOpenTimes[app.id], prior > timestamp { return }
+        NewlyInstalledAppStore.recordOpen(app.id, at: openedAt)
         recentAppOpenTimes[app.id] = timestamp
         var updated = recentApps.filter { $0.id != app.id }
         let insertion = updated.firstIndex { entry in
@@ -617,81 +560,18 @@ final class SettingsStore: ObservableObject {
         }.map(\.element)
     }
 
-    func dockCompanionSide(for appKey: String, availableAppKeys: Set<String>) -> DockCompanionAppSide {
-        if dockCompanionLeftAppKeys.contains(appKey) { return .left }
-        if dockCompanionRightAppsCustomized {
-            return dockCompanionRightAppKeys.contains(appKey) ? .right : .hidden
-        }
-        return availableAppKeys.contains(appKey) ? .right : .hidden
-    }
-
-    func setDockCompanionLeft(_ isSelected: Bool, appKey: String) {
-        if isSelected {
-            dockCompanionLeftAppKeys.insert(appKey)
-            dockCompanionRightAppKeys.remove(appKey)
-        } else {
-            dockCompanionLeftAppKeys.remove(appKey)
-        }
-    }
-
-    func setDockCompanionRight(_ isSelected: Bool, appKey: String, availableAppKeys: Set<String>) {
-        if !dockCompanionRightAppsCustomized {
-            dockCompanionRightAppKeys = Set(availableAppKeys.filter { !dockCompanionLeftAppKeys.contains($0) })
-            dockCompanionRightAppsCustomized = true
-        }
-        if isSelected {
-            dockCompanionLeftAppKeys.remove(appKey)
-            dockCompanionRightAppKeys.insert(appKey)
-        } else {
-            dockCompanionRightAppKeys.remove(appKey)
-        }
-    }
-
-    @discardableResult
-    func addDockCompanionApp(applicationURL: URL, side: DockCompanionAppSide, availableAppKeys: Set<String>) -> Bool {
-        let url = applicationURL.standardizedFileURL
-        guard url.pathExtension.lowercased() == "app",
-              let bundle = Bundle(url: url),
-              bundle.infoDictionary != nil else { return false }
-        let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-            ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
-            ?? url.deletingPathExtension().lastPathComponent
-        let bundleIdentifier = bundle.bundleIdentifier
-        let appKey = bundleIdentifier ?? "name:\(name)"
-        let wasAdded = dockCompanionAddedApps.contains { $0.id == appKey }
-        let previousSide = dockCompanionSide(for: appKey, availableAppKeys: availableAppKeys)
-        if !wasAdded {
-            dockCompanionAddedApps.append(FavoriteApp(
-                id: appKey,
-                bundleIdentifier: bundleIdentifier,
-                applicationName: name,
-                bundlePath: url.path
-            ))
-        }
-        switch side {
-        case .left:
-            setDockCompanionLeft(true, appKey: appKey)
-        case .right:
-            setDockCompanionRight(true, appKey: appKey, availableAppKeys: availableAppKeys.union([appKey]))
-        case .hidden:
-            break
-        }
-        return !wasAdded || previousSide != side
-    }
-
     func transparency(in mode: TaskDockLayoutMode) -> Double {
         transparencyByMode[mode] ?? 0
     }
 
     func setTransparency(_ value: Double, in mode: TaskDockLayoutMode) {
-        guard mode == .dockCompanion else { return }
         let clamped = min(max(value, 0), 0.7)
         guard transparencyByMode[mode] != clamped else { return }
         transparencyByMode[mode] = clamped
     }
 
     func showsHiddenApps(in mode: TaskDockLayoutMode) -> Bool {
-        hiddenAppsByMode[mode] ?? false
+        true
     }
 
     func setShowsHiddenApps(_ value: Bool, in mode: TaskDockLayoutMode) {
@@ -754,7 +634,6 @@ final class SettingsStore: ObservableObject {
         if let data = try? JSONEncoder().encode(blockedWindowRules) {
             defaults.set(data, forKey: blockedWindowRulesKey)
         }
-        defaults.set(taskItemHighlightStyle.rawValue, forKey: taskItemHighlightStyleKey)
         for mode in TaskDockLayoutMode.allCases {
             ModePreferenceStorage.save(ModePreferenceSnapshot(
                 transparency: transparency(in: mode),
@@ -770,17 +649,6 @@ final class SettingsStore: ObservableObject {
         defaults.set(favoriteMagnificationEnabled, forKey: favoriteMagnificationEnabledKey)
         defaults.set(Double(favoriteMagnificationScale), forKey: favoriteMagnificationScaleKey)
         defaults.set(taskbarCollapseSameAppWindows, forKey: taskbarCollapseSameAppWindowsKey)
-        defaults.set(Array(dockCompanionLeftAppKeys), forKey: dockCompanionLeftAppKeysKey)
-        defaults.set(Array(dockCompanionRightAppKeys), forKey: dockCompanionRightAppKeysKey)
-        defaults.set(dockCompanionRightAppsCustomized, forKey: dockCompanionRightAppsCustomizedKey)
-        if let data = try? JSONEncoder().encode(dockCompanionAddedApps) {
-            defaults.set(data, forKey: dockCompanionAddedAppsKey)
-        }
-        defaults.set(dockCompanionMinimumWindowCount, forKey: dockCompanionMinimumWindowCountKey)
-        defaults.set(dockCompanionCollapseThreshold, forKey: dockCompanionCollapseThresholdKey)
-        defaults.set(dockCompanionShowsRecentWindows, forKey: dockCompanionShowsRecentWindowsKey)
-        defaults.set(dockCompanionShowsBottomBar, forKey: dockCompanionShowsBottomBarKey)
-        defaults.set(dockCompanionOverlayEnabled, forKey: dockCompanionOverlayEnabledKey)
         defaults.set(toggleModifier.rawValue, forKey: toggleModifierKey)
         defaults.set(appOrder, forKey: appOrderKey)
         if let data = try? JSONEncoder().encode(favoriteApps) {

@@ -5,10 +5,12 @@ enum FavoriteFolderClickBehavior: String, CaseIterable {
     case popoverList = "popoverList"
     case openInFinder = "openInFinder"
 
+    static let isPopoverListEnabled = false
     static let settingsKey = "taskdock.favoriteFolderClickBehaviorV1"
     static let overridesKey = "taskdock.favoriteFolderClickOverridesV1"
 
     static var defaultBehavior: FavoriteFolderClickBehavior {
+        guard isPopoverListEnabled else { return .openInFinder }
         guard let raw = UserDefaults.standard.string(forKey: settingsKey),
               let value = FavoriteFolderClickBehavior(rawValue: raw) else {
             return .popoverList
@@ -17,6 +19,7 @@ enum FavoriteFolderClickBehavior: String, CaseIterable {
     }
 
     static func effective(for folder: FavoriteFolder) -> FavoriteFolderClickBehavior {
+        guard isPopoverListEnabled else { return .openInFinder }
         if let dict = UserDefaults.standard.dictionary(forKey: overridesKey) as? [String: String],
            let raw = dict[folder.path],
            let override = FavoriteFolderClickBehavior(rawValue: raw) {
@@ -45,6 +48,19 @@ enum FavoriteFolderClickBehavior: String, CaseIterable {
         onOpenPopover: @escaping () -> Void,
         onRemove: @escaping () -> Void
     ) -> [FavoriteShelfMenuAction] {
+        guard isPopoverListEnabled else {
+            return [
+                .submenu(title: "选项", children: [
+                    FavoriteShelfMenuAction(title: "从程序坞中移除", perform: onRemove),
+                    FavoriteShelfMenuAction(
+                        title: "在访达中显示",
+                        perform: { NSWorkspace.shared.activateFileViewerSelecting([folder.url]) }
+                    )
+                ]),
+                .separator,
+                FavoriteShelfMenuAction(title: "打开“\(folder.name)”", perform: onOpenInFinder)
+            ]
+        }
         let currentClick = effective(for: folder)
         let currentSort = FavoriteFolderSortOrder.order(for: folder.path)
         var actions: [FavoriteShelfMenuAction] = [
@@ -343,28 +359,13 @@ struct FavoriteFolderPopoverContent: View {
 
             // Search + Sort Switcher + Open in Finder
             HStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    FolderPopoverSearchField(
-                        placeholder: "搜索 \(currentDirectoryName)",
-                        query: $searchQuery,
-                        focusRequest: searchFocusRequest
-                    )
-                    if !searchQuery.isEmpty {
-                        Button {
-                            searchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .font(.system(size: 13))
-                .padding(.horizontal, 8)
-                .frame(height: 32)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                FloatingBubbleSearchBar(
+                    placeholder: "搜索 \(currentDirectoryName)",
+                    query: $searchQuery,
+                    focusRequest: searchFocusRequest,
+                    fontSize: 13,
+                    height: 32
+                )
 
                 HStack(spacing: 2) {
                     ForEach(FavoriteFolderSortOrder.allCases, id: \.rawValue) { mode in
@@ -377,10 +378,10 @@ struct FavoriteFolderPopoverContent: View {
                                 .font(.system(size: 11, weight: selected ? .semibold : .regular))
                                 .foregroundStyle(selected ? Color.primary : Color.secondary)
                                 .padding(.horizontal, 6)
-                                .frame(height: 24)
+                                .frame(height: 26)
                                 .background(
                                     selected ? Color.primary.opacity(0.14) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 5)
+                                    in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
                                 )
                                 .contentShape(Rectangle())
                         }
@@ -389,7 +390,7 @@ struct FavoriteFolderPopoverContent: View {
                     }
                 }
                 .padding(3)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                .floatingBubbleControlWell(cornerRadius: 8)
                 .help("切换排序方式（最新修改 / 按名称）")
 
                 Button {
@@ -401,8 +402,8 @@ struct FavoriteFolderPopoverContent: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: 20, height: 20)
-                        .frame(width: 30, height: 30)
-                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                        .frame(width: 32, height: 32)
+                        .floatingBubbleControlWell(cornerRadius: 8)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -548,33 +549,5 @@ struct FavoriteFolderPopoverContent: View {
         .help(helpText)
         .accessibilityLabel(helpText)
         .dockMenuFocusAppearance()
-    }
-}
-
-private struct FolderPopoverSearchField: View {
-    let placeholder: String
-    @Binding var query: String
-    let focusRequest: UUID?
-    @FocusState private var isFocused: Bool
-
-    @ViewBuilder
-    var body: some View {
-        if #available(macOS 13, *) {
-            field.defaultFocus($isFocused, focusRequest != nil)
-        } else {
-            field
-        }
-    }
-
-    private var field: some View {
-        TextField(placeholder, text: $query)
-            .textFieldStyle(.plain)
-            .focused($isFocused)
-            .task(id: focusRequest) {
-                guard focusRequest != nil else { return }
-                await Task.yield()
-                guard !Task.isCancelled else { return }
-                isFocused = true
-            }
     }
 }

@@ -474,7 +474,7 @@ struct DockNativeMenuSeparator: View {
 
     var body: some View {
         Rectangle()
-            .fill(colorScheme == .light ? Color.black.opacity(0.105) : Color.white.opacity(0.145))
+            .fill(colorScheme == .light ? Color.black.opacity(0.22) : Color.white.opacity(0.20))
             .frame(height: 1)
             .padding(.horizontal, horizontalInset)
             .frame(height: totalHeight)
@@ -780,10 +780,6 @@ enum DockNativeMenuBuilder {
                 symbol: isSingleIcon ? "checkmark" : nil,
                 perform: onToggleSingleIcon
             ))
-            optionChildren.append(FavoriteShelfMenuAction(
-                title: "屏蔽此类窗口",
-                perform: onBlockWindowType
-            ))
             actions.append(.submenu(title: "选项", children: optionChildren))
             actions.append(.separator)
         }
@@ -828,24 +824,9 @@ enum DockNativeMenuBuilder {
     }
 
     static func applicationsMenu(
-        currentHoverBehavior: String,
-        onSetHoverBehavior: @escaping (String) -> Void,
         onOpenApplicationsFolder: @escaping () -> Void
     ) -> [FavoriteShelfMenuAction] {
-        let isAutoOpen = currentHoverBehavior == RecentAppHoverBehavior.programList.rawValue
-        return [
-            .sectionHeader("悬停显示方式"),
-            FavoriteShelfMenuAction(
-                title: "名称气泡（点击展开）",
-                symbol: !isAutoOpen ? "checkmark" : nil,
-                perform: { onSetHoverBehavior(RecentAppHoverBehavior.nameBubble.rawValue) }
-            ),
-            FavoriteShelfMenuAction(
-                title: "自动展开程序列表",
-                symbol: isAutoOpen ? "checkmark" : nil,
-                perform: { onSetHoverBehavior(RecentAppHoverBehavior.programList.rawValue) }
-            ),
-            .separator,
+        [
             FavoriteShelfMenuAction(
                 title: "打开“应用程序”",
                 perform: onOpenApplicationsFolder

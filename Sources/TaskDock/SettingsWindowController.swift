@@ -29,7 +29,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         let rootView = AnyView(
             SettingsView(
-                settings: settings, license: license, windows: windows,
+                settings: settings, license: license,
                 onChanged: onChanged,
                 onVisualChanged: onVisualChanged,
                 onLayoutChanged: onLayoutChanged,
@@ -60,15 +60,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func update(windows: [WindowModel]) {
-        hostingView.rootView = AnyView(
-            SettingsView(
-                settings: settings, license: license, windows: windows,
-                onChanged: onChanged,
-                onVisualChanged: onVisualChanged,
-                onLayoutChanged: onLayoutChanged,
-                onOpenLicense: onOpenLicense
-            )
-        )
+        // SettingsView observes SettingsStore, LicenseService, and UpdateChecker directly;
+        // avoiding rootView replacement prevents slider/shortcut focus resets on window polls.
     }
 
     func show() {

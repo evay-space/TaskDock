@@ -12,13 +12,12 @@ enum DockIconIndicatorState: Equatable {
         case .none:
             return .zero
         case .runningNoWindow:
-            let d = 2.8 * scale
+            let d = 2.7 * scale
             return CGSize(width: d, height: d)
         case .hasWindow:
-            let d = FavoriteMagnificationLayout.indicatorDiameter * scale
-            return CGSize(width: d, height: d)
+            return CGSize(width: 8.2 * scale, height: 2.4 * scale)
         case .focused:
-            return CGSize(width: 12 * scale, height: 3 * scale)
+            return CGSize(width: 12.5 * scale, height: 3.2 * scale)
         }
     }
 
@@ -27,11 +26,128 @@ enum DockIconIndicatorState: Equatable {
         case .none:
             return .clear
         case .runningNoWindow:
-            return NSColor(calibratedWhite: isDark ? 0.78 : 0.25, alpha: isDark ? 0.56 : 0.48)
+            return isDark
+                ? NSColor(calibratedWhite: 0.72, alpha: 0.90)
+                : NSColor(calibratedWhite: 0.38, alpha: 0.80)
         case .hasWindow:
             return favoriteRunningIndicatorColor(isDark: isDark)
         case .focused:
-            return .controlAccentColor
+            let base = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .controlAccentColor
+            let effect = FocusIndicatorEffect.current
+            switch effect {
+            case .plain:
+                if isDark {
+                    return (base.blended(withFraction: 0.06, of: .white) ?? base).withAlphaComponent(0.98)
+                } else {
+                    return (base.blended(withFraction: 0.04, of: NSColor(calibratedWhite: 0.22, alpha: 1)) ?? base)
+                        .withAlphaComponent(0.98)
+                }
+            case .dropShadow:
+                return isDark
+                    ? (base.blended(withFraction: 0.10, of: .white) ?? base).withAlphaComponent(0.98)
+                    : base
+            case .ambientGlow:
+                return isDark
+                    ? (base.blended(withFraction: 0.16, of: .white) ?? base).withAlphaComponent(1.0)
+                    : base
+            case .liquidGlass:
+                return isDark
+                    ? (base.blended(withFraction: 0.06, of: .white) ?? base).withAlphaComponent(0.98)
+                    : (base.blended(withFraction: 0.04, of: .black) ?? base).withAlphaComponent(0.98)
+            case .softGradient:
+                return base
+            case .mutedBlue:
+                var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+                base.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+                return isDark
+                    ? NSColor(hue: h, saturation: s * 0.56, brightness: min(1.0, b * 0.94), alpha: 0.96)
+                    : NSColor(hue: h, saturation: s * 0.62, brightness: b * 0.86, alpha: 0.94)
+            }
+        }
+    }
+
+    private static let gradientLayerName = "focusGradient"
+
+    private func applyFocusVisualEffect(to layer: CALayer, targetBounds: CGRect, targetRadius: CGFloat,
+                                        scale: CGFloat, isDark: Bool) {
+        layer.masksToBounds = false
+        guard self == .focused else {
+            layer.shadowOpacity = 0
+            layer.shadowRadius = 0
+            layer.shadowOffset = .zero
+            layer.borderWidth = 0
+            layer.borderColor = nil
+            layer.sublayers?.removeAll(where: { $0.name == Self.gradientLayerName })
+            return
+        }
+
+        let effect = FocusIndicatorEffect.current
+        let base = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .controlAccentColor
+
+        if effect != .softGradient {
+            layer.sublayers?.removeAll(where: { $0.name == Self.gradientLayerName })
+        }
+
+        switch effect {
+        case .plain, .mutedBlue:
+            layer.shadowOpacity = 0
+            layer.shadowRadius = 0
+            layer.shadowOffset = .zero
+            layer.borderWidth = 0
+            layer.borderColor = nil
+
+        case .dropShadow:
+            layer.borderWidth = 0
+            layer.borderColor = nil
+            layer.shadowColor = NSColor.black.cgColor
+            layer.shadowOffset = CGSize(width: 0, height: -0.6 * scale)
+            layer.shadowRadius = 2.6 * scale
+            layer.shadowOpacity = isDark ? 0.65 : 0.35
+
+        case .ambientGlow:
+            layer.borderWidth = 0
+            layer.borderColor = nil
+            let glow = isDark
+                ? (base.blended(withFraction: 0.18, of: .white) ?? base)
+                : base
+            layer.shadowColor = glow.cgColor
+            layer.shadowOffset = .zero
+            layer.shadowRadius = (isDark ? 4.5 : 3.0) * scale
+            layer.shadowOpacity = isDark ? 0.80 : 0.45
+
+        case .liquidGlass:
+            layer.borderWidth = 0.55 * scale
+            layer.borderColor = NSColor(calibratedWhite: 1.0, alpha: isDark ? 0.42 : 0.48).cgColor
+            layer.shadowColor = NSColor.black.cgColor
+            layer.shadowOffset = CGSize(width: 0, height: -0.5 * scale)
+            layer.shadowRadius = 2.2 * scale
+            layer.shadowOpacity = isDark ? 0.55 : 0.28
+
+        case .softGradient:
+            layer.borderWidth = 0
+            layer.borderColor = nil
+            layer.shadowColor = NSColor.black.cgColor
+            layer.shadowOffset = CGSize(width: 0, height: -0.5 * scale)
+            layer.shadowRadius = 2.4 * scale
+            layer.shadowOpacity = isDark ? 0.55 : 0.28
+
+            let grad: CAGradientLayer
+            if let existing = layer.sublayers?.first(where: { $0.name == Self.gradientLayerName }) as? CAGradientLayer {
+                grad = existing
+            } else {
+                grad = CAGradientLayer()
+                grad.name = Self.gradientLayerName
+                grad.masksToBounds = true
+                layer.addSublayer(grad)
+            }
+            let topColor = (base.blended(withFraction: isDark ? 0.34 : 0.24, of: .white) ?? base).cgColor
+            let bottomColor = (base.blended(withFraction: isDark ? 0.14 : 0.18, of: .black) ?? base).cgColor
+            grad.colors = [topColor, bottomColor]
+            // AppKit layer-backed coordinate system has y=0 at bottom, y=1 at top
+            grad.startPoint = CGPoint(x: 0.5, y: 1.0)
+            grad.endPoint = CGPoint(x: 0.5, y: 0.0)
+            grad.frame = targetBounds
+            grad.cornerRadius = targetRadius
         }
     }
 
@@ -48,6 +164,7 @@ enum DockIconIndicatorState: Equatable {
         if layer.bounds != targetBounds { layer.bounds = targetBounds }
         if layer.cornerRadius != targetRadius { layer.cornerRadius = targetRadius }
         layer.backgroundColor = targetColor
+        applyFocusVisualEffect(to: layer, targetBounds: targetBounds, targetRadius: targetRadius, scale: scale, isDark: isDark)
 
         guard animated else {
             layer.removeAnimation(forKey: "indicatorBounds")
@@ -65,6 +182,16 @@ enum DockIconIndicatorState: Equatable {
             spring.mass = 1.0
             spring.duration = spring.settlingDuration
             layer.add(spring, forKey: "indicatorBounds")
+            if let grad = layer.sublayers?.first(where: { $0.name == Self.gradientLayerName }) {
+                let gradSpring = CASpringAnimation(keyPath: "bounds")
+                gradSpring.fromValue = NSValue(rect: fromBounds)
+                gradSpring.toValue = NSValue(rect: targetBounds)
+                gradSpring.stiffness = 220
+                gradSpring.damping = 22
+                gradSpring.mass = 1.0
+                gradSpring.duration = gradSpring.settlingDuration
+                grad.add(gradSpring, forKey: "indicatorBounds")
+            }
         }
         if abs(fromRadius - targetRadius) > 0.01 {
             let cornerAnim = CABasicAnimation(keyPath: "cornerRadius")
@@ -94,6 +221,7 @@ struct MinimalCanvasSlotDescriptor {
     var shortcutLabel: String? = nil
     let isDimmed: Bool
     let isHidden: Bool
+    var showsIndicatorWhenHidden: Bool = false
     let extraOffsetX: CGFloat
 }
 
@@ -411,20 +539,44 @@ final class MinimalWaveTransformController: ObservableObject {
         // Update hover name bubble directly in AppKit (zero SwiftUI re-render).
         if let hintHost {
             if s.draggedSlot == nil, !s.contextMenuOpen, let hovered = effectiveFrame.hover,
-               s.slotCenters.indices.contains(hovered.slot),
-               let centerX = s.slotCenters[hovered.slot],
-               let title = s.slotTitles[hovered.slot], !title.isEmpty,
-               !(hovered.slot == s.recentSlot && s.suppressRecentHint) {
-                let m = slotMotions.indices.contains(hovered.slot) ? slotMotions[hovered.slot] : MinimalIconMotion()
-                let isControl = hovered.slot >= s.trashSlot
-                let iconCenterX = centerX + m.horizontalOffset + (isControl ? folderControlYield : 0)
-                let iconHeight = s.iconWidths[hovered.slot] * m.scale
-                let iconBottomY = FavoriteMagnificationLayout.iconBottomInset * s.taskbarContentScale
-                    - FavoriteMagnificationLayout.lift(for: m.scale) * s.taskbarContentScale
-                    + s.taskbarVisualLift
-                let iconTopY = iconBottomY + iconHeight
-                hintHost.show(title: title, iconCenterX: iconCenterX, iconTopY: iconTopY,
-                    panelScale: s.taskbarPanelScale, canvasWidth: s.canvasWidth)
+               s.slotTitles[hovered.slot] != nil {
+                // Match the visually displaced icon under the cursor so magnification
+                // never shows a neighbor's bubble (e.g. Trash while hovering Applications).
+                var displaySlot = hovered.slot
+                var bestEdgeDist = CGFloat.greatestFiniteMagnitude
+                var bestCenterDist = CGFloat.greatestFiniteMagnitude
+                for candidate in s.slotTitles.keys {
+                    guard s.slotCenters.indices.contains(candidate),
+                          let c = s.slotCenters[candidate] else { continue }
+                    let cm = slotMotions.indices.contains(candidate) ? slotMotions[candidate] : MinimalIconMotion()
+                    let visualCenter = c + cm.horizontalOffset + (candidate >= s.trashSlot ? folderControlYield : 0)
+                    let visualHalf = s.iconWidths[candidate] * cm.scale / 2
+                    let centerDist = abs(hovered.pointerX - visualCenter)
+                    let edgeDist = max(0, centerDist - visualHalf)
+                    if edgeDist < bestEdgeDist - 0.001
+                        || (abs(edgeDist - bestEdgeDist) <= 0.001 && centerDist < bestCenterDist) {
+                        bestEdgeDist = edgeDist
+                        bestCenterDist = centerDist
+                        displaySlot = candidate
+                    }
+                }
+                if s.slotCenters.indices.contains(displaySlot),
+                   let centerX = s.slotCenters[displaySlot],
+                   let title = s.slotTitles[displaySlot], !title.isEmpty,
+                   !(displaySlot == s.recentSlot && s.suppressRecentHint) {
+                    let m = slotMotions.indices.contains(displaySlot) ? slotMotions[displaySlot] : MinimalIconMotion()
+                    let isControl = displaySlot >= s.trashSlot
+                    let iconCenterX = centerX + m.horizontalOffset + (isControl ? folderControlYield : 0)
+                    let iconHeight = s.iconWidths[displaySlot] * m.scale
+                    let iconBottomY = FavoriteMagnificationLayout.iconBottomInset * s.taskbarContentScale
+                        - FavoriteMagnificationLayout.lift(for: m.scale) * s.taskbarContentScale
+                        + s.taskbarVisualLift
+                    let iconTopY = iconBottomY + iconHeight
+                    hintHost.show(title: title, iconCenterX: iconCenterX, iconTopY: iconTopY,
+                        panelScale: s.taskbarPanelScale, canvasWidth: s.canvasWidth)
+                } else {
+                    hintHost.hide()
+                }
             } else {
                 hintHost.hide()
             }
@@ -546,11 +698,14 @@ final class MinimalWaveTransformView: NSView {
 
     override func layout() {
         super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         hostingView.frame = bounds
         if bounds.size != lastBoundsSize {
             lastBoundsSize = bounds.size
             reapplyLayerTransform()
         }
+        CATransaction.commit()
     }
 
     func updateContent(_ rootView: AnyView) {
@@ -568,7 +723,9 @@ final class MinimalWaveTransformView: NSView {
     }
 
     private func reapplyLayerTransform() {
-        guard let layer else { return }
+        guard let layer, !bounds.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         let z: CGFloat = lastScaleX > 1.001 ? lastScaleX : 0
         layer.zPosition = z
         if let host = superview, host.subviews.count == 1 {
@@ -576,6 +733,7 @@ final class MinimalWaveTransformView: NSView {
         }
         if lastDX == 0 && lastLift == 0 && lastScaleX == 1 && lastScaleY == 1 {
             layer.transform = CATransform3DIdentity
+            CATransaction.commit()
             return
         }
         let cx = bounds.midX
@@ -586,6 +744,7 @@ final class MinimalWaveTransformView: NSView {
         t = CATransform3DScale(t, lastScaleX, lastScaleY, 1)
         t = CATransform3DTranslate(t, -cx, -cy, 0)
         layer.transform = t
+        CATransaction.commit()
     }
 }
 
@@ -947,12 +1106,14 @@ final class MinimalDockCanvasView: NSView {
     private var pressStartedAt: CFTimeInterval = 0
     private var dimmedItemIDs: Set<String> = []
     private var pressGeneration = 0
+    private var focusEffectObserver: NSObjectProtocol?
 
     deinit {
         if let mouseDownMonitor { NSEvent.removeMonitor(mouseDownMonitor) }
         if let mouseUpMonitor { NSEvent.removeMonitor(mouseUpMonitor) }
         if let globalMouseUpMonitor { NSEvent.removeMonitor(globalMouseUpMonitor) }
         if let consumedMouseUpObserver { NotificationCenter.default.removeObserver(consumedMouseUpObserver) }
+        if let focusEffectObserver { NotificationCenter.default.removeObserver(focusEffectObserver) }
     }
 
     override init(frame frameRect: NSRect) {
@@ -962,6 +1123,13 @@ final class MinimalDockCanvasView: NSView {
         scrollClipLayer.masksToBounds = false
         scrollClipLayer.anchorPoint = .zero
         layer?.addSublayer(scrollClipLayer)
+        focusEffectObserver = NotificationCenter.default.addObserver(
+            forName: FocusIndicatorEffect.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateIndicatorColors()
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -1368,13 +1536,18 @@ final class MinimalDockCanvasView: NSView {
             if icon.opacity != targetOpacity { icon.opacity = targetOpacity }
 
             if let indicator = indicatorLayers[id] {
-                let indOpacity: Float = desc.indicatorState != .none && !desc.isHidden ? 1 : 0
+                let showInd = desc.indicatorState != .none && (!desc.isHidden || desc.showsIndicatorWhenHidden)
+                let indOpacity: Float = showInd ? 1 : 0
                 if indicator.opacity != indOpacity { indicator.opacity = indOpacity }
                 if indOpacity > 0 {
-                    let indScale = FavoriteMagnificationLayout.indicatorScale(for: scale)
+                    let indMotionScale = desc.showsIndicatorWhenHidden ? m.scale : scale
+                    let indMotionDx = (desc.showsIndicatorWhenHidden ? m.horizontalOffset : (desc.isHidden ? 0 : m.horizontalOffset))
+                        + desc.extraOffsetX + (desc.isControl ? folderControlYield : 0)
+                    let indLiftY = -FavoriteMagnificationLayout.lift(for: indMotionScale) * contentScale
+                    let indScale = FavoriteMagnificationLayout.indicatorScale(for: indMotionScale)
                     let indPos = CGPoint(
-                        x: iconPosition.x,
-                        y: FavoriteMagnificationLayout.runningIndicatorCenter * contentScale + liftY + visualLift
+                        x: centerX + indMotionDx,
+                        y: FavoriteMagnificationLayout.runningIndicatorCenter * contentScale + indLiftY + visualLift
                     )
                     if indicator.position != indPos { indicator.position = indPos }
                     if indicator.transform.m11 != indScale { indicator.transform = CATransform3DMakeScale(indScale, indScale, 1) }
