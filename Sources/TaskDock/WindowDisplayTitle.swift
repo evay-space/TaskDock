@@ -4,7 +4,7 @@ enum UURemoteWindowPolicy {
     static let bundleIdentifier = "com.netease.uuremote"
 
     private static let nonDeviceTitles: Set<String> = [
-        "uu远程", "网易uu远程", "uuremote", "主窗口", "登录", "设置", "偏好设置", "关于"
+        "uu远程", "网易uu远程", "uuremote", "主窗口", "主界面", "登录", "设置", "偏好设置", "关于"
     ]
 
     static func deviceName(from rawTitle: String) -> String? {
@@ -23,10 +23,18 @@ enum UURemoteWindowPolicy {
         return title
     }
 
+    static func deviceName(fromDisplayLabel label: String) -> String? {
+        guard let prefix = label.range(
+            of: #"^(?:显示屏|Display)\s*\d+\s*[(（][^）)]+[)）]\s*"#,
+            options: [.regularExpression, .caseInsensitive]) else { return nil }
+        let name = label[prefix.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
     static func isConnectedDeviceWindow(bundleIdentifier: String?, title: String, applicationName: String) -> Bool {
         guard bundleIdentifier == Self.bundleIdentifier else { return false }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != applicationName else { return false }
+        guard !trimmed.isEmpty, trimmed.caseInsensitiveCompare(applicationName) != .orderedSame else { return false }
         return !nonDeviceTitles.contains(trimmed.lowercased())
     }
 }
@@ -58,7 +66,8 @@ enum WindowDisplayTitle {
             if let uuRemoteDeviceName, !uuRemoteDeviceName.isEmpty {
                 return uuRemoteDeviceName
             }
-            if let deviceName = UURemoteWindowPolicy.deviceName(from: title) {
+            if title.caseInsensitiveCompare(applicationName) != .orderedSame,
+               let deviceName = UURemoteWindowPolicy.deviceName(from: title) {
                 return deviceName
             }
         }

@@ -18,6 +18,10 @@ struct FullscreenPresentationSelfTest {
         )) // Half-screen tiling does not hide TaskDock.
         precondition(!FullscreenPresentationDetector.coversDisplay(secondary, primary))
         precondition(FullscreenPresentationDetector.coversDisplay(secondary, secondary))
+        precondition(FullscreenPresentationDetector.isScreenCaptureOverlay(bundleIdentifier: "com.apple.screencaptureui"))
+        precondition(FullscreenPresentationDetector.isScreenCaptureOverlay(bundleIdentifier: "cn.better365.iShotPro"))
+        precondition(!FullscreenPresentationDetector.isScreenCaptureOverlay(bundleIdentifier: "com.google.Chrome"))
+        precondition(!FullscreenPresentationDetector.isScreenCaptureOverlay(bundleIdentifier: nil))
         print("FULLSCREEN_PRESENTATION_OK")
     }
 }

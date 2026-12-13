@@ -20,6 +20,8 @@ struct TaskbarItemSizingSelfTest {
         precondition(TaskbarItemSizing.displayTitle("页面 - Microsoft Edge", bundleIdentifier: "com.microsoft.edgemac") == "页面")
         precondition(TaskbarItemSizing.displayTitle("Microsoft Edge", bundleIdentifier: "com.microsoft.edgemac") == "浏览器窗口")
         precondition(TaskbarItemSizing.displayTitle("文件 - Microsoft Edge", bundleIdentifier: "other") == "文件 - Microsoft Edge")
+        precondition(TaskbarItemSizing.displayTitle("页面 - Google Chrome - 工作", bundleIdentifier: "com.google.Chrome") == "页面")
+        precondition(TaskbarItemSizing.displayTitle("Google Chrome", bundleIdentifier: "com.google.Chrome") == "浏览器窗口")
         let frames = TaskbarItemSizing.groupFrames(widths: [[72, 220], [100], [148, 88]], spacing: 4)
         precondition(frames.count == 3)
         precondition(frames[0].minX == 0 && frames[0].maxX == 296)

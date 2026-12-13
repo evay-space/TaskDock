@@ -11,11 +11,13 @@ enum FullscreenPresentationDetector {
 
     static func isCoveringTaskbarScreen(excludingPID: pid_t, screen: NSScreen?) -> Bool {
         guard let screen,
-              let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-              frontmostPID != excludingPID,
+              let frontmost = NSWorkspace.shared.frontmostApplication,
+              frontmost.processIdentifier != excludingPID,
+              !isScreenCaptureOverlay(bundleIdentifier: frontmost.bundleIdentifier),
               let displayNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
             return false
         }
+        let frontmostPID = frontmost.processIdentifier
         let displayFrame = CGDisplayBounds(CGDirectDisplayID(displayNumber.uint32Value))
         guard displayFrame.width > 0, displayFrame.height > 0,
               let entries = CGWindowListCopyWindowInfo(
@@ -122,6 +124,15 @@ enum FullscreenPresentationDetector {
                 && abs(frame.minY - display.minY) <= 4
                 && abs(frame.width - display.width) <= 8
                 && frame.height >= 16 && frame.height <= 64
+        }
+    }
+
+    static func isScreenCaptureOverlay(bundleIdentifier: String?) -> Bool {
+        switch bundleIdentifier?.lowercased() {
+        case "com.apple.screencaptureui", "com.apple.screenshot", "cn.better365.ishotpro", "cn.better365.ishot":
+            return true
+        default:
+            return false
         }
     }
 

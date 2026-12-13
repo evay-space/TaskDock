@@ -18,6 +18,19 @@ import Foundation
         precondition(title("内存使用量高的原因 - Microsoft Edge") == "内存使用量高的原因 - Microsoft Edge")
         precondition(title("教程 - Memory usage in Swift") == "教程 - Memory usage in Swift")
         precondition(title("教程 - 内存使用量高 - 1.0 GB", "com.apple.Safari") == "教程 - 内存使用量高 - 1.0 GB")
+        let uu = UURemoteWindowPolicy.bundleIdentifier
+        let remoteTitle = WindowDisplayTitle.resolve(rawTitle: "正在控制 - EH机",
+            applicationName: "UU远程", bundleIdentifier: uu)
+        precondition(remoteTitle == "EH机")
+        precondition(UURemoteWindowPolicy.isConnectedDeviceWindow(
+            bundleIdentifier: uu, title: remoteTitle, applicationName: "UU远程"))
+        for title in ["UU远程", "主界面", "登录", "设置"] {
+            precondition(!UURemoteWindowPolicy.isConnectedDeviceWindow(
+                bundleIdentifier: uu, title: title, applicationName: "UU远程"))
+        }
+        precondition(UURemoteWindowPolicy.deviceName(fromDisplayLabel: "显示屏1 (Built-in Display) 测试主机") == "测试主机")
+        precondition(UURemoteWindowPolicy.deviceName(fromDisplayLabel: "Display 2 (External Monitor) Test Host") == "Test Host")
+        precondition(UURemoteWindowPolicy.deviceName(fromDisplayLabel: "显示屏1 (Built-in Display)") == nil)
         print("WINDOW_DISPLAY_TITLE_OK")
     }
 }

@@ -36,67 +36,96 @@ final class NotesWindowTitleReader {
     }
 }
 
-/// Reads the connected remote device name from UU远程's custom top-bar AX children
-/// (UU远程 leaves NSWindow.title empty on both its home and remote control windows).
+/// Reads UU Remote's native toolbar and statistics overlay without opening either.
 final class UURemoteWindowTitleReader {
-    private var cache: [Int: (name: String?, fetchedAt: Date)] = [:]
-    private let cacheTTL: TimeInterval = 8.0
+    struct Session {
+        let name: String?
+        let metrics: UURemoteConnectionMetrics
+    }
 
-    func connectedDeviceName(in window: AXUIElement) -> String? {
+    private var cache: [Int: (session: Session?, fetchedAt: TimeInterval)] = [:]
+    private let sessionCacheTTL: TimeInterval = 3
+    private let inactiveCacheTTL: TimeInterval = 8
+
+    func session(in window: AXUIElement) -> Session? {
         let key = Int(CFHash(window))
-        let now = Date()
-        if let entry = cache[key], now.timeIntervalSince(entry.fetchedAt) < cacheTTL {
-            return entry.name
+        let now = ProcessInfo.processInfo.systemUptime
+        if let entry = cache[key],
+           now - entry.fetchedAt < (entry.session == nil ? inactiveCacheTTL : sessionCacheTTL) {
+            return entry.session
         }
-        let result = readDeviceName(in: window)
+        let result = readSession(in: window)
         cache[key] = (result, now)
         if cache.count > 16 {
-            cache = cache.filter { now.timeIntervalSince($0.value.fetchedAt) < cacheTTL * 2 }
+            cache = cache.filter { now - $0.value.fetchedAt < inactiveCacheTTL * 2 }
         }
         return result
     }
 
-    private func readDeviceName(in window: AXUIElement) -> String? {
-        let deadline = Date().addingTimeInterval(0.025)
-        AXUIElementSetMessagingTimeout(window, 0.02)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &value) == .success,
-              let children = value as? [AXUIElement] else { return nil }
+    private func readSession(in window: AXUIElement) -> Session? {
+        var deadline = ProcessInfo.processInfo.systemUptime + 0.04
+        var remaining = 32
 
-        var hasControlMarker = false
-        var firstDeviceCandidate: String?
-        for child in children.prefix(12) {
-            guard Date() < deadline else { break }
-            AXUIElementSetMessagingTimeout(child, 0.015)
-            var roleRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
-                  let role = roleRef as? String else { continue }
+        func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+            return value
+        }
+
+        AXUIElementSetMessagingTimeout(window, 0.012)
+        let top = (attribute(window, kAXChildrenAttribute) as? [AXUIElement] ?? []).prefix(16)
+        var markers = false
+        var deviceName: String?
+        var readings: [String] = []
+        var containers: [AXUIElement] = []
+
+        func read(_ child: AXUIElement, depth: Int) {
+            guard remaining > 0, ProcessInfo.processInfo.systemUptime < deadline else { return }
+            remaining -= 1
+            AXUIElementSetMessagingTimeout(child, 0.012)
+            let role = attribute(child, kAXRoleAttribute) as? String ?? ""
             if role == kAXImageRole {
-                if !hasControlMarker {
-                    var descRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(child, kAXDescriptionAttribute as CFString, &descRef) == .success,
-                       let desc = descRef as? String,
-                       desc.hasPrefix("control icon") || desc.contains("window tab plus") {
-                        hasControlMarker = true
-                    }
+                let description = (attribute(child, kAXDescriptionAttribute) as? String ?? "").lowercased()
+                if description.hasPrefix("control icon") || description.contains("window tab plus") {
+                    markers = true
                 }
-            } else if role == kAXStaticTextRole, firstDeviceCandidate == nil {
-                var valRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(child, kAXValueAttribute as CFString, &valRef) == .success,
-                   let text = (valRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !text.isEmpty,
-                   !text.contains("\n"),
-                   text != "控制中心",
-                   !text.hasPrefix("显示屏"),
-                   !text.lowercased().hasPrefix("display"),
-                   text.range(of: #"^\d{2}:\d{2}(:\d{2})?$"#, options: .regularExpression) == nil {
-                    firstDeviceCandidate = text
+            } else if [kAXStaticTextRole, kAXTextAreaRole, "AXUnknown"].contains(role) {
+                let keys = [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute]
+                guard let text = keys.lazy.compactMap({ key in
+                    (attribute(child, key) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                }).first(where: { !$0.isEmpty && $0.count <= 320 }) else { return }
+
+                if let host = UURemoteWindowPolicy.deviceName(fromDisplayLabel: text), depth == 0 {
+                    deviceName = host
+                    return
                 }
-            }
-            if hasControlMarker, let firstDeviceCandidate {
-                return firstDeviceCandidate
+                // A network overlay may be exposed as one text element or split label/value elements.
+                guard role == kAXStaticTextRole || UURemoteConnectionMetrics.isMetricLabel(text) else { return }
+                readings.append(text)
+                if depth == 0, deviceName == nil, !text.contains("\n"),
+                   !UURemoteConnectionMetrics.isMetricLabel(text),
+                   text.range(of: #"^(控制中心|当前|显示屏.*|display.*|\d{2}:\d{2}(?::\d{2})?)$"#,
+                              options: [.regularExpression, .caseInsensitive]) == nil,
+                   text.range(of: #"^[\d.:% ％–—-]+$"#, options: .regularExpression) == nil {
+                    deviceName = text
+                }
+            } else if depth < 2 && [kAXToolbarRole, kAXGroupRole, "AXPopover"].contains(role) {
+                if depth == 0 { containers.append(child) }
+                else if let children = attribute(child, kAXChildrenAttribute) as? [AXUIElement] {
+                    for item in children.prefix(10) { read(item, depth: depth + 1) }
+                }
             }
         }
-        return hasControlMarker ? firstDeviceCandidate : nil
+
+        for child in top { read(child, depth: 0) }
+        guard markers else { return nil }
+        deadline = ProcessInfo.processInfo.systemUptime + 0.025
+        for container in containers {
+            if let children = attribute(container, kAXChildrenAttribute) as? [AXUIElement] {
+                for child in children.prefix(10) { read(child, depth: 1) }
+            }
+        }
+        return Session(name: deviceName ?? "远程会话", metrics: .parse(readings))
     }
 }

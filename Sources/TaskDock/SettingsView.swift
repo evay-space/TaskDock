@@ -236,6 +236,14 @@ struct SettingsView: View {
                 }
             }
 
+            settingsSection(title: "音乐播放") {
+                settingsToggle(
+                    title: "显示音乐播放胶囊",
+                    description: "显示歌名、演唱者和播放控制。关闭后立即停止检测音乐播放器。",
+                    isOn: $settings.musicPlaybackEnabled
+                )
+            }
+
             settingsSection(title: "窗口与避让") {
                 settingsToggle(
                     title: "自动避让任务栏",

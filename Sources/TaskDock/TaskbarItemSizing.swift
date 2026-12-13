@@ -12,9 +12,13 @@ enum TaskbarItemSizing {
     static let maximumWidthRange: ClosedRange<CGFloat> = 80...320
 
     static func displayTitle(_ title: String, bundleIdentifier: String?) -> String {
-        guard bundleIdentifier == "com.microsoft.edgemac" else { return title }
+        let appName: String
+        switch bundleIdentifier {
+        case "com.microsoft.edgemac": appName = "Microsoft Edge"
+        case "com.google.Chrome": appName = "Google Chrome"
+        default: return title
+        }
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let appName = "Microsoft Edge"
         if title.compare(appName, options: .caseInsensitive) == .orderedSame { return "浏览器窗口" }
         guard let range = title.range(of: " - \(appName)", options: [.backwards, .caseInsensitive]) else { return title }
         let page = String(title[..<range.lowerBound])

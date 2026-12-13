@@ -265,6 +265,9 @@ struct MinimalWaveLayoutSpec {
     var recentSeparatorSpacing: CGFloat = 0
     var taskbarItemSpacing: CGFloat = 2
     var draggedSlot: Int? = nil
+    var draggedIconMotion: MinimalIconMotion? = nil
+    var isReordering = false
+    var isSettlingReorder = false
     var contextMenuOpen: Bool = false
     var suppressRecentHint: Bool = false
     var taskbarBaseHeight: CGFloat = 44
@@ -616,9 +619,8 @@ final class MinimalWaveTransformController: ObservableObject {
                 view.applyTransform(dx: 0, lift: 0, scaleX: 1, scaleY: 1)
                 return
             }
-            let m = slotMotions[slot]
-            let dx = (s.draggedSlot == slot) ? 0 : m.horizontalOffset
-            view.applyTransform(dx: dx, lift: m.lift, scaleX: m.scale, scaleY: m.scale)
+            let motion = s.draggedSlot == slot ? (s.draggedIconMotion ?? slotMotions[slot]) : slotMotions[slot]
+            view.applyTransform(dx: motion.horizontalOffset, lift: motion.lift, scaleX: motion.scale, scaleY: motion.scale)
 
         case .indicator(let slot):
             guard slotMotions.indices.contains(slot) else {
@@ -1296,6 +1298,7 @@ final class MinimalDockCanvasView: NSView {
         CATransaction.setDisableActions(true)
 
         for id in Array(iconLayers.keys) where !nextSlotIDs.contains(id) {
+            previousIconBases.removeValue(forKey: id)
             iconLayers.removeValue(forKey: id)?.removeFromSuperlayer()
             indicatorLayers.removeValue(forKey: id)?.removeFromSuperlayer()
             badgeLayers.removeValue(forKey: id)?.removeFromSuperlayer()
@@ -1497,6 +1500,25 @@ final class MinimalDockCanvasView: NSView {
         text.frame = CGRect(x: 0, y: 1 * sizeScale, width: diameter, height: diameter - 1 * sizeScale)
     }
 
+    private var previousIconBases: [String: CGFloat] = [:]
+    private var previousDraggedMotion: MinimalIconMotion?
+
+    // Keep the shift independent of the hover wave's live layer positions.
+    private func animateReorder(_ layer: CALayer, by delta: CGFloat) {
+        let currentOffset = layer.presentation().map { $0.position.x - layer.position.x } ?? 0
+        animateAdditive(layer, keyPath: "position.x", from: delta + currentOffset)
+    }
+
+    private func animateAdditive(_ layer: CALayer, keyPath: String, from value: CGFloat) {
+        let animation = CABasicAnimation(keyPath: keyPath)
+        animation.fromValue = value
+        animation.toValue = 0
+        animation.isAdditive = true
+        animation.duration = FavoriteShelfInteractionMetrics.dragSettleDuration
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(animation, forKey: "minimal-reorder-\(keyPath)")
+    }
+
     func render(
         spec: MinimalWaveLayoutSpec,
         slotMotions: [MinimalIconMotion],
@@ -1516,23 +1538,44 @@ final class MinimalDockCanvasView: NSView {
         let panelScale = spec.taskbarPanelScale
         let visualLift = spec.taskbarVisualLift
 
+        let releasedDragMotion = spec.isSettlingReorder && spec.draggedIconMotion == nil ? previousDraggedMotion : nil
+        previousDraggedMotion = spec.draggedIconMotion
         for desc in spec.canvasSlots {
             let id = desc.item.id
             guard let icon = iconLayers[id],
                   spec.slotCenters.indices.contains(desc.slot),
                   let centerX = spec.slotCenters[desc.slot] else { continue }
-            let m = slotMotions.indices.contains(desc.slot) ? slotMotions[desc.slot] : MinimalIconMotion()
-            let scale = desc.isHidden ? 1 : m.scale
-            let dx = (desc.isHidden ? 0 : m.horizontalOffset) + desc.extraOffsetX
-                + (desc.isControl ? folderControlYield : 0)
+            let followsDrag = desc.slot == spec.draggedSlot
+            let waveMotion = slotMotions.indices.contains(desc.slot) ? slotMotions[desc.slot] : MinimalIconMotion()
+            let motion = followsDrag ? (spec.draggedIconMotion ?? waveMotion) : waveMotion
+            let scale = motion.scale
+            let base = centerX + desc.extraOffsetX
+            let previousBase = previousIconBases.updateValue(base, forKey: id)
+            let dx = motion.horizontalOffset + (desc.isControl ? folderControlYield : 0)
             let liftY = -FavoriteMagnificationLayout.lift(for: scale) * contentScale
             let iconBottomY = FavoriteMagnificationLayout.iconBottomInset * contentScale + liftY + visualLift
-            let iconPosition = CGPoint(x: centerX + dx, y: iconBottomY)
+            let iconPosition = CGPoint(x: base + dx, y: iconBottomY)
 
             let targetOpacity: Float = desc.isHidden ? 0 : 1
+            if spec.isReordering, let previousBase {
+                let released = followsDrag ? releasedDragMotion : nil
+                let delta = previousBase - base + (released.map { $0.horizontalOffset - dx } ?? 0)
+                if (!followsDrag || released != nil) && abs(delta) >= 0.5 {
+                    animateReorder(icon, by: delta)
+                    if let indicator = indicatorLayers[id] { animateReorder(indicator, by: delta) }
+                    if let badge = badgeLayers[id] { animateReorder(badge, by: delta) }
+                    if let shortcut = shortcutLayers[id] { animateReorder(shortcut, by: delta) }
+                }
+                if released != nil {
+                    let current = icon.presentation() ?? icon
+                    animateAdditive(icon, keyPath: "transform.scale", from: current.transform.m11 - scale)
+                    animateAdditive(icon, keyPath: "position.y", from: current.position.y - iconBottomY)
+                }
+            }
             if icon.position != iconPosition { icon.position = iconPosition }
             if icon.transform.m11 != scale { icon.transform = CATransform3DMakeScale(scale, scale, 1) }
-            if icon.zPosition != scale { icon.zPosition = scale }
+            let z = followsDrag ? 20 + scale : scale
+            if icon.zPosition != z { icon.zPosition = z }
             if icon.opacity != targetOpacity { icon.opacity = targetOpacity }
 
             if let indicator = indicatorLayers[id] {
@@ -1540,14 +1583,10 @@ final class MinimalDockCanvasView: NSView {
                 let indOpacity: Float = showInd ? 1 : 0
                 if indicator.opacity != indOpacity { indicator.opacity = indOpacity }
                 if indOpacity > 0 {
-                    let indMotionScale = desc.showsIndicatorWhenHidden ? m.scale : scale
-                    let indMotionDx = (desc.showsIndicatorWhenHidden ? m.horizontalOffset : (desc.isHidden ? 0 : m.horizontalOffset))
-                        + desc.extraOffsetX + (desc.isControl ? folderControlYield : 0)
-                    let indLiftY = -FavoriteMagnificationLayout.lift(for: indMotionScale) * contentScale
-                    let indScale = FavoriteMagnificationLayout.indicatorScale(for: indMotionScale)
+                    let indScale = FavoriteMagnificationLayout.indicatorScale(for: scale)
                     let indPos = CGPoint(
-                        x: centerX + indMotionDx,
-                        y: FavoriteMagnificationLayout.runningIndicatorCenter * contentScale + indLiftY + visualLift
+                        x: base + dx,
+                        y: FavoriteMagnificationLayout.runningIndicatorCenter * contentScale + liftY + visualLift
                     )
                     if indicator.position != indPos { indicator.position = indPos }
                     if indicator.transform.m11 != indScale { indicator.transform = CATransform3DMakeScale(indScale, indScale, 1) }

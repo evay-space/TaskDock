@@ -90,6 +90,9 @@ final class SettingsStore: ObservableObject {
         didSet { favoriteMagnificationEnabled = favoriteMagnificationScale > 1.001; save() }
     }
     @Published var taskbarCollapseSameAppWindows: Bool { didSet { save() } }
+    @Published var musicPlaybackEnabled: Bool {
+        didSet { defaults.set(musicPlaybackEnabled, forKey: Self.musicPlaybackEnabledKey) }
+    }
     @Published var toggleModifier: TaskbarToggleModifier { didSet { save() } }
     @Published private(set) var appOrder: [String] { didSet { save() } }
     @Published private(set) var minimalAppOrder: [String] {
@@ -137,6 +140,7 @@ final class SettingsStore: ObservableObject {
     private let favoriteMagnificationEnabledKey = "taskdock.favoriteMagnificationEnabled"
     private let favoriteMagnificationScaleKey = "taskdock.favoriteMagnificationScale"
     private let taskbarCollapseSameAppWindowsKey = "taskdock.taskbarCollapseSameAppWindows"
+    static let musicPlaybackEnabledKey = "taskdock.musicPlaybackEnabled"
     private let toggleModifierKey = "taskdock.toggleModifier"
     private let appOrderKey = "taskdock.appOrder"
     private let minimalAppOrderKey = "taskdock.minimalAppOrder"
@@ -206,6 +210,7 @@ final class SettingsStore: ObservableObject {
         favoriteMagnificationScale = savedMagnificationScale.isFinite
             ? min(max(CGFloat(savedMagnificationScale), 1.0), 2.4) : 2.0
         taskbarCollapseSameAppWindows = defaults.bool(forKey: taskbarCollapseSameAppWindowsKey)
+        musicPlaybackEnabled = defaults.object(forKey: Self.musicPlaybackEnabledKey) as? Bool ?? true
         toggleModifier = TaskbarToggleModifier(rawValue: defaults.string(forKey: toggleModifierKey) ?? "option") ?? .option
         var seenAppKeys = Set<String>()
         appOrder = (defaults.stringArray(forKey: appOrderKey) ?? []).filter {
@@ -602,7 +607,9 @@ final class SettingsStore: ObservableObject {
         let keys = orderedMinimalAppKeys(with: groups.map(\.id))
         var targets: [MinimalShortcutTarget] = []
         for key in keys {
-            if let groupWindows = groupsByID[key], groupWindows.count > 1 {
+            if let groupWindows = groupsByID[key], groupWindows.contains(where: \.isUURemoteSession) {
+                targets.append(contentsOf: groupWindows.map(MinimalShortcutTarget.window))
+            } else if let groupWindows = groupsByID[key], groupWindows.count > 1 {
                 let collapsed = singleIconAppIDs.contains(key)
                     || taskbarCollapseSameAppWindows
                     || autoCollapsed.contains(key)

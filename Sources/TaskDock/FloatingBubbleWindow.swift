@@ -25,7 +25,7 @@ extension View {
 /// Shared window rows for collapsed groups in both taskbar layouts.
 struct FloatingBubbleWindowChoiceRow: View {
     let title: String
-    var profileAvatar: EdgeProfileAvatar? = nil
+    var profileAvatar: BrowserProfileAvatar? = nil
     let isMinimized: Bool
     let isFocused: Bool
     let onSelect: () -> Void
@@ -37,7 +37,7 @@ struct FloatingBubbleWindowChoiceRow: View {
             Button(action: onSelect) {
                 HStack(spacing: 8) {
                     if let profileAvatar {
-                        EdgeProfileAvatarBadge(avatar: profileAvatar, size: 16)
+                        BrowserProfileAvatarBadge(avatar: profileAvatar, size: 16)
                             .equatable()
                     }
                     Text(title).lineLimit(1)
@@ -1287,5 +1287,258 @@ private struct FloatingBubbleShape: Shape {
         p.addQuadCurve(to: CGPoint(x: r, y: 0), control: .zero)
         p.closeSubpath()
         return p
+    }
+}
+
+/// Coordinates single-row hover state across list rows without mutating parent SwiftUI `@State`,
+/// preventing full-popover `body` re-evaluations on every pointer move.
+final class FloatingListHoverCoordinator {
+    private var activeRowID: String?
+    private var clearActiveRow: (() -> Void)?
+
+    func setHovered(_ isHovered: Bool, id: String, clear: @escaping () -> Void) {
+        if isHovered {
+            if activeRowID != id {
+                let previousClear = clearActiveRow
+                activeRowID = id
+                clearActiveRow = clear
+                previousClear?()
+            } else {
+                clearActiveRow = clear
+            }
+        } else if activeRowID == id {
+            activeRowID = nil
+            clearActiveRow = nil
+        }
+    }
+
+    func reset() {
+        let previousClear = clearActiveRow
+        activeRowID = nil
+        clearActiveRow = nil
+        previousClear?()
+    }
+}
+
+/// Applies a pure CoreAnimation `CAGradientLayer` mask directly on `NSScrollView.layer`,
+/// avoiding SwiftUI `.mask(...)` offscreen re-rasterization and `@State` updates during 120Hz scrolling.
+struct ScrollViewBottomFadeAttachment: NSViewRepresentable {
+    let itemCount: Int
+    let isEnabled: Bool
+    var fadeHeight: CGFloat = 50
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.isEnabled = isEnabled
+        view.fadeHeight = fadeHeight
+        view.lastItemCount = itemCount
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        var changed = false
+        if nsView.isEnabled != isEnabled {
+            nsView.isEnabled = isEnabled
+            changed = true
+        }
+        if abs(nsView.fadeHeight - fadeHeight) > 0.5 {
+            nsView.fadeHeight = fadeHeight
+            changed = true
+        }
+        if nsView.lastItemCount != itemCount {
+            nsView.lastItemCount = itemCount
+            changed = true
+        }
+        if changed {
+            nsView.scheduleSync()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: ProbeView, coordinator: ()) {
+        nsView.detach()
+    }
+
+    final class ProbeView: NSView {
+        var isEnabled = true
+        var fadeHeight: CGFloat = 50
+        var lastItemCount: Int = -1
+
+        private weak var trackedScrollView: NSScrollView?
+        private weak var trackedDocView: NSView?
+        private var observers: [NSObjectProtocol] = []
+        private let gradientMask: CAGradientLayer = {
+            let layer = CAGradientLayer()
+            layer.startPoint = CGPoint(x: 0.5, y: 0.0)
+            layer.endPoint = CGPoint(x: 0.5, y: 1.0)
+            return layer
+        }()
+        private var appliedStrength: CGFloat = -1
+        private var appliedSize: CGSize = .zero
+        private var pendingAsync = false
+
+        deinit {
+            detach()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                detach()
+            } else {
+                scheduleSync()
+            }
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            if window != nil {
+                scheduleSync()
+            }
+        }
+
+        func scheduleSync() {
+            guard !pendingAsync else { return }
+            pendingAsync = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingAsync = false
+                self.syncMask()
+            }
+        }
+
+        private func attachIfNeeded() {
+            guard let scrollView = enclosingScrollView else { return }
+            let docView = scrollView.documentView
+            guard scrollView !== trackedScrollView || docView !== trackedDocView else { return }
+            removeObservers()
+            trackedScrollView = scrollView
+            trackedDocView = docView
+            scrollView.wantsLayer = true
+
+            let clipView = scrollView.contentView
+            clipView.postsBoundsChangedNotifications = true
+            scrollView.postsFrameChangedNotifications = true
+            docView?.postsFrameChangedNotifications = true
+
+            let nc = NotificationCenter.default
+            observers.append(
+                nc.addObserver(forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main) { [weak self] _ in
+                    self?.syncMask()
+                }
+            )
+            observers.append(
+                nc.addObserver(forName: NSView.frameDidChangeNotification, object: scrollView, queue: .main) { [weak self] _ in
+                    self?.syncMask()
+                }
+            )
+            if let docView {
+                observers.append(
+                    nc.addObserver(forName: NSView.frameDidChangeNotification, object: docView, queue: .main) { [weak self] _ in
+                        self?.syncMask()
+                    }
+                )
+            }
+        }
+
+        private func removeObservers() {
+            let nc = NotificationCenter.default
+            for token in observers {
+                nc.removeObserver(token)
+            }
+            observers.removeAll()
+        }
+
+        func detach() {
+            removeObservers()
+            if let scrollView = trackedScrollView, scrollView.layer?.mask === gradientMask {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                scrollView.layer?.mask = nil
+                CATransaction.commit()
+            }
+            trackedScrollView = nil
+            trackedDocView = nil
+            appliedStrength = -1
+            appliedSize = .zero
+        }
+
+        private func syncMask() {
+            attachIfNeeded()
+            guard let scrollView = trackedScrollView,
+                  let scrollLayer = scrollView.layer else { return }
+
+            guard isEnabled, let docView = scrollView.documentView else {
+                if scrollLayer.mask != nil {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    scrollLayer.mask = nil
+                    CATransaction.commit()
+                }
+                appliedStrength = 0
+                return
+            }
+
+            let bounds = scrollView.bounds
+            guard bounds.height > 1, bounds.width > 1 else { return }
+
+            let visibleRect = scrollView.contentView.documentVisibleRect
+            let docHeight = docView.frame.height
+            let remainingBottom: CGFloat = docView.isFlipped
+                ? max(0, docHeight - visibleRect.maxY)
+                : max(0, visibleRect.minY)
+
+            let strength: CGFloat
+            if remainingBottom <= 2.0 {
+                strength = 0
+            } else if remainingBottom >= 34.0 {
+                strength = 1
+            } else {
+                strength = ((remainingBottom / 34.0) * 8.0).rounded() / 8.0
+            }
+
+            // Fast path: 95%+ of scroll events stay at strength == 1 with unchanged bounds,
+            // so return immediately without touching CoreAnimation at all.
+            if strength == appliedStrength && bounds.size == appliedSize {
+                if (strength <= 0 && scrollLayer.mask == nil) || (strength > 0 && scrollLayer.mask === gradientMask) {
+                    return
+                }
+            }
+
+            appliedStrength = strength
+            appliedSize = bounds.size
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if strength <= 0.001 {
+                if scrollLayer.mask != nil {
+                    scrollLayer.mask = nil
+                }
+            } else {
+                gradientMask.frame = bounds
+                let h = bounds.height
+                let fadeStart = max(0, min(0.95, (h - fadeHeight) / h))
+                let span = 1.0 - fadeStart
+                gradientMask.locations = [
+                    0.0,
+                    NSNumber(value: Double(fadeStart)),
+                    NSNumber(value: Double(fadeStart + span * 0.34)),
+                    NSNumber(value: Double(fadeStart + span * 0.70)),
+                    1.0
+                ]
+                gradientMask.colors = [
+                    NSColor.black.cgColor,
+                    NSColor.black.cgColor,
+                    NSColor(calibratedWhite: 0, alpha: 1.0 - 0.28 * strength).cgColor,
+                    NSColor(calibratedWhite: 0, alpha: 1.0 - 0.72 * strength).cgColor,
+                    NSColor(calibratedWhite: 0, alpha: 1.0 - 1.00 * strength).cgColor
+                ]
+                if scrollLayer.mask !== gradientMask {
+                    scrollLayer.mask = gradientMask
+                }
+            }
+            CATransaction.commit()
+        }
     }
 }

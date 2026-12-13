@@ -435,15 +435,17 @@ struct FavoriteFolderPopoverContent: View {
                     }
                 }
                 .padding(.trailing, 10)
+                .background(alignment: .topLeading) {
+                    ScrollViewBottomFadeAttachment(
+                        itemCount: visibleEntries.count,
+                        isEnabled: visibleEntries.count > 10,
+                        fadeHeight: 48
+                    )
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                }
             }
             .frame(height: listHeight)
-
-            if visibleEntries.count > 10 {
-                Label("共 \(visibleEntries.count) 项 · 滚动查看更多", systemImage: "chevron.down")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-            }
         }
         .frame(width: 332)
         .padding(12)

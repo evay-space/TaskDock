@@ -86,6 +86,12 @@ struct WindowModel: Identifiable, Hashable {
     let axWindow: AXUIElement
     let finderTab: AXUIElement?
     var isTrashWindow = false
+    var uuRemoteMetrics: UURemoteConnectionMetrics? = nil
+
+    var isUURemoteSession: Bool {
+        uuRemoteMetrics != nil || UURemoteWindowPolicy.isConnectedDeviceWindow(
+            bundleIdentifier: bundleIdentifier, title: title, applicationName: applicationName)
+    }
 
     static let trashAppKey = "utility:trash"
     var appKey: String {
@@ -96,6 +102,7 @@ struct WindowModel: Identifiable, Hashable {
         lhs.id == rhs.id &&
         lhs.title == rhs.title &&
         lhs.isTrashWindow == rhs.isTrashWindow &&
+        lhs.uuRemoteMetrics == rhs.uuRemoteMetrics &&
         lhs.isMinimized == rhs.isMinimized &&
         lhs.isFocused == rhs.isFocused &&
         lhs.isMain == rhs.isMain

@@ -194,8 +194,11 @@ final class AXWindowService {
                 let title = (copyAttribute(axWindow, kAXTitleAttribute) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let selectedNoteTitle = app.bundleIdentifier == "com.apple.Notes"
                     ? notesTitleReader.title(in: axWindow) : nil
-                let uuRemoteDeviceName = app.bundleIdentifier == UURemoteWindowPolicy.bundleIdentifier
-                    ? uuRemoteTitleReader.connectedDeviceName(in: axWindow) : nil
+                let uuRemoteSession = app.bundleIdentifier == UURemoteWindowPolicy.bundleIdentifier
+                    ? uuRemoteTitleReader.session(in: axWindow) : nil
+                let uuRemoteDeviceName = uuRemoteSession.map { session in
+                    session.name ?? UURemoteWindowPolicy.deviceName(from: title) ?? "远程会话"
+                }
                 let role = copyAttribute(axWindow, kAXRoleAttribute) as? String ?? ""
                 let subrole = copyAttribute(axWindow, kAXSubroleAttribute) as? String
 
@@ -261,7 +264,8 @@ final class AXWindowService {
                         isMain: main && selected,
                         axWindow: axWindow,
                         finderTab: tab,
-                        isTrashWindow: entry.isTrash
+                        isTrashWindow: entry.isTrash,
+                        uuRemoteMetrics: uuRemoteSession?.metrics
                     )
                     appWindows.append((stableOrder, tabIndex, model))
                 }

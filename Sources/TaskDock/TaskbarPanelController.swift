@@ -47,10 +47,12 @@ final class TaskbarPanelController {
     private let trashStatus = TrashStatusService()
     private let favoriteBadges = FavoriteBadgeStore()
     private let windowProgress = WindowProgressStore()
+    private let musicPlayback = MusicPlaybackStore()
     private let progressScanner = WindowProgressScanner()
     private let license: LicenseService
     private let onOpenLicense: () -> Void
     private var licenseObservation: AnyCancellable?
+    private var musicPlaybackSettingObservation: AnyCancellable?
     private var hasLicenseAccess: Bool { license.isUnlocked || LicenseStatus.hasValidPurchase }
     private let collapseAnimator = TaskbarCollapseAnimator()
     private let badgePollQueue = DispatchQueue(label: "taskdock.dock-badges", qos: .utility)
@@ -128,6 +130,15 @@ final class TaskbarPanelController {
 
     func show() {
         settings.onFavoritesChanged = { [weak self] in self?.scheduleFavoritesPush() }
+        musicPlayback.onVisibilityChange = { [weak self] in
+            guard let self, self.settings.layoutMode == .minimal else { return }
+            self.reposition()
+            self.redrawPanels()
+        }
+        musicPlayback.setEnabled(settings.musicPlaybackEnabled)
+        musicPlaybackSettingObservation = settings.$musicPlaybackEnabled
+            .removeDuplicates()
+            .sink { [weak self] enabled in self?.musicPlayback.setEnabled(enabled) }
         pollDockFavorites(force: true)
         synchronizeSystemDockVisibility()
         seedRecentApplications()
@@ -216,6 +227,10 @@ final class TaskbarPanelController {
     }
 
     func stop() {
+        musicPlayback.onVisibilityChange = nil
+        musicPlayback.stop()
+        musicPlaybackSettingObservation?.cancel()
+        musicPlaybackSettingObservation = nil
         licenseObservation?.cancel()
         licenseObservation = nil
         pendingDockFavoritesPush?.cancel()
@@ -348,6 +363,7 @@ final class TaskbarPanelController {
             runningApplicationIDs: settings.layoutMode.isTaskbar ? runningApplicationIDs : [],
             favoriteBadges: favoriteBadges,
             windowProgress: windowProgress,
+            musicPlayback: musicPlayback,
             isAccessibilityTrusted: permissionService.isTrusted,
             minimalIdleWidth: settings.layoutMode == .minimal ? minimalTaskbarWidth() : 0,
             minimalCanvasWidth: minimalCanvasWidth,
@@ -463,18 +479,14 @@ final class TaskbarPanelController {
         let grouped = Dictionary(grouping: taskbarWindows, by: \.appKey)
         let idleCount = settings.displayedFavoriteApps.filter { grouped[$0.id] == nil }.count
         let widths = grouped.flatMap { appID, group -> [CGFloat] in
-            let showsAsCapsules = group.count > 1 || group.contains {
-                ($0.bundleIdentifier == "com.apple.finder" && !$0.isTrashWindow)
-                    || UURemoteWindowPolicy.isConnectedDeviceWindow(
-                        bundleIdentifier: $0.bundleIdentifier,
-                        title: $0.title,
-                        applicationName: $0.applicationName
-                    )
+            let hasRemoteSession = group.contains(where: \.isUURemoteSession)
+            let showsAsCapsules = hasRemoteSession || group.count > 1 || group.contains {
+                $0.bundleIdentifier == "com.apple.finder" && !$0.isTrashWindow
             }
-            if !showsAsCapsules || settings.singleIconAppIDs.contains(appID) {
+            if !showsAsCapsules || (!hasRemoteSession && settings.singleIconAppIDs.contains(appID)) {
                 return [MinimalTaskbarSizing.iconSlotWidth * scale]
             }
-            if settings.taskbarCollapseSameAppWindows && group.count >= 3 {
+            if !hasRemoteSession && settings.taskbarCollapseSameAppWindows && group.count >= 3 {
                 return [minimalItemWidth("\(group[0].applicationName) (\(group.count))", scale: scale)]
             }
             return group.map { minimalItemWidth(TaskbarItemSizing.displayTitle($0.title, bundleIdentifier: $0.bundleIdentifier), scale: scale) }
@@ -492,7 +504,8 @@ final class TaskbarPanelController {
         // Separators: before folder+applications section (if any apps) + before Trash.
         let separatorCount = (hasApps ? 1 : 0) + 1
         let separatorWidth = CGFloat(separatorCount) * MinimalTaskbarSizing.separatorExtraSpacing * scale
-        return insets + itemsWidth + downloadsWidth + separatorWidth
+        let musicWidth = musicPlayback.playback == nil ? 0 : (MusicPlayback.width + MinimalTaskbarSizing.itemSpacing) * scale
+        return insets + itemsWidth + downloadsWidth + musicWidth + separatorWidth
             + (CGFloat(max(0, count - 1)) * MinimalTaskbarSizing.itemSpacing
                 + MinimalTaskbarSizing.utilitiesWidth) * scale
     }
@@ -1268,7 +1281,8 @@ final class TaskbarPanelController {
 
     private func windowRenderSignature(isTrusted: Bool) -> String {
         let windowState = windows.map {
-            "\($0.id)|\($0.appKey)|\($0.title)|\($0.isMinimized)|\($0.isFocused)|\($0.isMain)"
+            let remote = $0.uuRemoteMetrics.map { "\($0.latencyMS ?? -1)|\($0.packetLossPercent ?? -1)" } ?? ""
+            return "\($0.id)|\($0.appKey)|\($0.title)|\($0.isMinimized)|\($0.isFocused)|\($0.isMain)|\(remote)"
         }.joined(separator: "\u{1F}")
         let pendingState = delayedTaskFirstSeen.keys.sorted().joined(separator: ",")
         let recentState = recentApplications.map(\.id).joined(separator: "\u{1F}")
