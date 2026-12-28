@@ -25,6 +25,8 @@ extension View {
 /// Shared window rows for collapsed groups in both taskbar layouts.
 struct FloatingBubbleWindowChoiceRow: View {
     let title: String
+    let weChatBadge: WeChatWindowBadge?
+    let isSettingsWindow: Bool
     var profileAvatar: BrowserProfileAvatar? = nil
     let isMinimized: Bool
     let isFocused: Bool
@@ -40,7 +42,11 @@ struct FloatingBubbleWindowChoiceRow: View {
                         BrowserProfileAvatarBadge(avatar: profileAvatar, size: 16)
                             .equatable()
                     }
-                    Text(title).lineLimit(1)
+                    if let weChatBadge {
+                        WeChatCornerBadge(kind: weChatBadge, size: 16)
+                    }
+                    TaskWindowTitle.title(title, settings: isSettingsWindow, size: NSFont.systemFontSize)
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if isMinimized { Image(systemName: "minus.circle") }
                     if isFocused { Image(systemName: "checkmark") }
@@ -126,7 +132,8 @@ private struct FloatingBubbleContextAnchor: NSViewRepresentable {
         private var isRegisteredForClicks = false
         private var pressStart: CGPoint?
         private var holdTimer: Timer?
-        private var openedByHold = false
+        // The press belongs to the menu through mouse-up, even if SwiftUI replaces its anchor.
+        private static var menuOwnsPress = false
 
         deinit {
             stopClickMonitor()
@@ -143,6 +150,13 @@ private struct FloatingBubbleContextAnchor: NSViewRepresentable {
             sharedClickMonitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
             ) { event in
+                if event.type == .leftMouseDown {
+                    menuOwnsPress = false
+                } else if menuOwnsPress {
+                    // Never start a reorder whose mouse-up would be swallowed by this menu.
+                    if event.type == .leftMouseUp { menuOwnsPress = false }
+                    return nil
+                }
                 var currentEvent: NSEvent? = event
                 var deadKeys: [ObjectIdentifier] = []
                 for (key, box) in monitoredViews {
@@ -180,7 +194,6 @@ private struct FloatingBubbleContextAnchor: NSViewRepresentable {
                 }
             }
             cancelHold()
-            openedByHold = false
         }
 
         private func cancelHold() {
@@ -190,12 +203,6 @@ private struct FloatingBubbleContextAnchor: NSViewRepresentable {
         }
 
         private func trackClick(_ event: NSEvent) -> NSEvent? {
-            if event.type == .leftMouseUp, openedByHold {
-                openedByHold = false
-                cancelHold()
-                return nil
-            }
-
             guard let window, event.window === window, !isHiddenOrHasHiddenAncestor else {
                 cancelHold()
                 return event
@@ -220,7 +227,10 @@ private struct FloatingBubbleContextAnchor: NSViewRepresentable {
                             self.cancelHold()
                             return
                         }
-                        self.openedByHold = true
+                        self.cancelHold()
+                        guard !Self.menuOwnsPress else { return }
+                        Self.menuOwnsPress = true
+                        NotificationCenter.default.post(name: .taskDockConsumedLeftMouseUp, object: nil)
                         self.showMenu()
                     }
                 }
@@ -491,7 +501,12 @@ private struct LeadingArrowPopoverAnchor: NSViewRepresentable {
             window.makeKeyAndOrderFront(nil)
             localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
                 guard let self else { return event }
-                if event.type == .keyDown, event.keyCode == 53 { self.dismiss?(); return nil }
+                if event.type == .keyDown, event.keyCode == 53 {
+                    if let editor = self.panel?.firstResponder as? NSTextView,
+                       editor.delegate is ApplicationSearchField { return event }
+                    self.dismiss?()
+                    return nil
+                }
                 if event.type != .keyDown {
                     let loc = NSEvent.mouseLocation
                     let insidePanel = self.panel.map {
@@ -1539,6 +1554,66 @@ struct ScrollViewBottomFadeAttachment: NSViewRepresentable {
                 }
             }
             CATransaction.commit()
+        }
+    }
+}
+
+// The field editor owns marked text, candidate navigation and the placeholder.
+final class ApplicationSearchField: NSTextField {}
+
+struct ApplicationSearchInput: NSViewRepresentable {
+    @Binding var query: String
+    let focusRequest: UUID?
+    let move: (Int) -> Void
+    let submit: () -> Void
+    let dismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> ApplicationSearchField {
+        let field = ApplicationSearchField()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.cell?.usesSingleLineMode = true
+        field.font = .systemFont(ofSize: 13.5)
+        field.placeholderString = "搜索所有应用程序"
+        field.delegate = context.coordinator
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: ApplicationSearchField, context: Context) {
+        let delegate = context.coordinator
+        delegate.input = self
+        if (field.currentEditor() as? NSTextView)?.hasMarkedText() != true && field.stringValue != query {
+            field.stringValue = query
+        }
+        if let request = focusRequest, request != delegate.request {
+            delegate.request = request
+            DispatchQueue.main.async { [weak field] in field?.window?.makeFirstResponder(field) }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var input: ApplicationSearchInput
+        var request: UUID?
+        init(_ input: ApplicationSearchInput) { self.input = input }
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            input.query = field.stringValue
+        }
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.moveDown(_:)): input.move(1)
+            case #selector(NSResponder.moveUp(_:)): input.move(-1)
+            case #selector(NSResponder.insertNewline(_:)): input.submit()
+            case #selector(NSResponder.cancelOperation(_:)):
+                if textView.string.isEmpty { input.dismiss() }
+                else { textView.string = ""; control.stringValue = ""; input.query = "" }
+            default: return false
+            }
+            return true
         }
     }
 }

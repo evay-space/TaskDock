@@ -5,8 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_PATH="$PROJECT_ROOT/AppBundle/TaskDock.app"
 ICON_SOURCE="$PROJECT_ROOT/Resources/TaskDockIcon.png"
-DETECTED_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F '"' '/Apple Development/ { print $2; exit }')"
-SIGNING_IDENTITY="${TASKDOCK_SIGNING_IDENTITY:-${DETECTED_IDENTITY:--}}"
+source "$SCRIPT_DIR/taskdock-signing.sh"
+SIGNING_IDENTITY="$(taskdock_signing_identity)"
 
 cd "$PROJECT_ROOT"
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
@@ -61,6 +61,8 @@ if [[ -f "$ICON_SOURCE" ]]; then
 fi
 taskdock_sign_browser_bridge "$APP_PATH" "$SIGNING_IDENTITY"
 codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none "$APP_PATH"
+taskdock_verify_identity "$APP_PATH"
+if [[ "${1:-}" == "--build-only" ]]; then exit 0; fi
 xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null || true
 swift -e 'import AppKit; for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == "com.taskdock.app" { app.terminate() }'
 for attempt in {1..30}; do

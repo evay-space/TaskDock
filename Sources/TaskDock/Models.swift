@@ -85,12 +85,27 @@ struct WindowModel: Identifiable, Hashable {
     let isMain: Bool
     let axWindow: AXUIElement
     let finderTab: AXUIElement?
+    var isSettingsWindow = false
+    var isAppHidden = false
+    var isWeChatMiniProgram = false
     var isTrashWindow = false
     var uuRemoteMetrics: UURemoteConnectionMetrics? = nil
 
     var isUURemoteSession: Bool {
         uuRemoteMetrics != nil || UURemoteWindowPolicy.isConnectedDeviceWindow(
             bundleIdentifier: bundleIdentifier, title: title, applicationName: applicationName)
+    }
+
+    static let weChatKey = "com.tencent.xinWeChat"
+    static let weChatAuxiliaryKey = "utility:wechat-windows"
+
+    // AXMain follows the key mini program too. Keep the actual app identity for actions.
+    var minimalGroupKey: String {
+        if bundleIdentifier == "com.tencent.flue.WeApp" && isWeChatMiniProgram { return Self.weChatAuxiliaryKey }
+        guard appKey == Self.weChatKey, !id.hasSuffix("-hidden-app") else { return appKey }
+        let name = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isWeChatMiniProgram && (name.isEmpty || ["微信", "WeChat", "Weixin"].contains(name)) { return appKey }
+        return Self.weChatAuxiliaryKey
     }
 
     static let trashAppKey = "utility:trash"
@@ -101,8 +116,11 @@ struct WindowModel: Identifiable, Hashable {
     static func == (lhs: WindowModel, rhs: WindowModel) -> Bool {
         lhs.id == rhs.id &&
         lhs.title == rhs.title &&
+        lhs.isSettingsWindow == rhs.isSettingsWindow &&
+        lhs.isWeChatMiniProgram == rhs.isWeChatMiniProgram &&
         lhs.isTrashWindow == rhs.isTrashWindow &&
         lhs.uuRemoteMetrics == rhs.uuRemoteMetrics &&
+        lhs.isAppHidden == rhs.isAppHidden &&
         lhs.isMinimized == rhs.isMinimized &&
         lhs.isFocused == rhs.isFocused &&
         lhs.isMain == rhs.isMain

@@ -7,6 +7,16 @@ enum DockIconIndicatorState: Equatable {
     case hasWindow
     case focused
 
+    static func resolve(_ windows: [WindowModel], running: Bool = true,
+                        focused: (WindowModel) -> Bool) -> Self {
+        var state: Self = running || !windows.isEmpty ? .runningNoWindow : .none
+        for window in windows where !window.isMinimized && !window.isAppHidden && !window.id.hasSuffix("-hidden-app") {
+            if focused(window) { return .focused }
+            state = .hasWindow
+        }
+        return state
+    }
+
     func size(scale: CGFloat) -> CGSize {
         switch self {
         case .none:
@@ -30,9 +40,9 @@ enum DockIconIndicatorState: Equatable {
                 ? NSColor(calibratedWhite: 0.72, alpha: 0.90)
                 : NSColor(calibratedWhite: 0.38, alpha: 0.80)
         case .hasWindow:
-            return favoriteRunningIndicatorColor(isDark: isDark)
+            return NSColor.white.withAlphaComponent(0.96)
         case .focused:
-            let base = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .controlAccentColor
+            let base = NSColor.systemBlue
             let effect = FocusIndicatorEffect.current
             switch effect {
             case .plain:
@@ -58,7 +68,8 @@ enum DockIconIndicatorState: Equatable {
                 return base
             case .mutedBlue:
                 var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-                base.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+                guard let rgb = base.usingColorSpace(.sRGB) else { return base }
+                rgb.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
                 return isDark
                     ? NSColor(hue: h, saturation: s * 0.56, brightness: min(1.0, b * 0.94), alpha: 0.96)
                     : NSColor(hue: h, saturation: s * 0.62, brightness: b * 0.86, alpha: 0.94)
@@ -82,7 +93,7 @@ enum DockIconIndicatorState: Equatable {
         }
 
         let effect = FocusIndicatorEffect.current
-        let base = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .controlAccentColor
+        let base = NSColor.systemBlue
 
         if effect != .softGradient {
             layer.sublayers?.removeAll(where: { $0.name == Self.gradientLayerName })
@@ -222,6 +233,7 @@ struct MinimalCanvasSlotDescriptor {
     let isDimmed: Bool
     let isHidden: Bool
     var showsIndicatorWhenHidden: Bool = false
+    var showsVoiceBadge: Bool = false
     let extraOffsetX: CGFloat
 }
 
@@ -274,6 +286,8 @@ struct MinimalWaveLayoutSpec {
     var taskbarVisualLift: CGFloat = 0
     var favoriteIconRestOffset: CGFloat = 0
     var calendarIconDate: Date = Date()
+    var capsuleIDs: Set<String> = []
+    var animateCollapse = false
     var canvasSlots: [MinimalCanvasSlotDescriptor] = []
     var canvasSeparators: [MinimalCanvasSeparatorDescriptor] = []
 }
@@ -702,8 +716,9 @@ final class MinimalWaveTransformView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        hostingView.frame = bounds
+        if hostingView.frame != bounds { hostingView.frame = bounds }
         if bounds.size != lastBoundsSize {
+            hostingView.layoutSubtreeIfNeeded()
             lastBoundsSize = bounds.size
             reapplyLayerTransform()
         }
@@ -751,20 +766,21 @@ final class MinimalWaveTransformView: NSView {
 }
 
 struct MinimalWaveLayerBox<Content: View>: NSViewRepresentable {
+    @Environment(\.taskFillDeferred) private var taskFillDeferred
     let controller: MinimalWaveTransformController
     let role: MinimalWaveTargetRole
     var passesThroughHitTest: Bool = true
     @ViewBuilder let content: () -> Content
 
     func makeNSView(context: Context) -> MinimalWaveTransformView {
-        let view = MinimalWaveTransformView(rootView: AnyView(content()), passesThroughHitTest: passesThroughHitTest)
+        let view = MinimalWaveTransformView(rootView: AnyView(content().environment(\.taskFillDeferred, taskFillDeferred)), passesThroughHitTest: passesThroughHitTest)
         controller.register(view, role: role)
         return view
     }
 
     func updateNSView(_ view: MinimalWaveTransformView, context: Context) {
         view.passesThroughHitTest = passesThroughHitTest
-        view.updateContent(AnyView(content()))
+        view.updateContent(AnyView(content().environment(\.taskFillDeferred, taskFillDeferred)))
         controller.register(view, role: role)
     }
 
@@ -1244,7 +1260,7 @@ final class MinimalDockCanvasView: NSView {
         guard let id = pressedItemID else { return }
         pressedItemID = nil
         pressGeneration += 1
-        guard !dimmedItemIDs.contains(id) else { return }
+        // The menu owns its own dimming. Always retire the transient press as well.
         let generation = pressGeneration
         DockIconLayerShared.schedulePressClear(startedAt: pressStartedAt) { [weak self] in
             guard let self, self.pressGeneration == generation else { return }
@@ -1277,9 +1293,31 @@ final class MinimalDockCanvasView: NSView {
         CATransaction.commit()
     }
 
+    private var previousCapsuleIDs = Set<String>()
+
+    private func animateReturningIcon(_ icon: CALayer) {
+        let duration = MinimalTaskbarSizing.capsuleToIconDuration
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.isAdditive = true
+        grow.fromValue = Double(TaskbarItemSizing.capsuleIconSize / FavoriteMagnificationLayout.iconSize) - 1
+        grow.toValue = 0
+        let iconDuration = MinimalTaskbarSizing.iconScaleDuration(total: duration)
+        grow.beginTime = duration - iconDuration
+        grow.fillMode = .backwards
+        grow.duration = iconDuration
+        grow.timingFunction = CAMediaTimingFunction(name: .linear)
+        let iconTimeline = CAAnimationGroup()
+        iconTimeline.duration = duration
+        iconTimeline.animations = [grow]
+        icon.add(iconTimeline, forKey: "capsuleToIcon")
+    }
+
     func configure(spec: MinimalWaveLayoutSpec) {
         guard let rootLayer = layer else { return }
         let previousStates = Dictionary(uniqueKeysWithValues: currentSlots.map { ($0.item.id, $0.indicatorState) })
+        let previousVoiceBadges = Dictionary(uniqueKeysWithValues: currentSlots.map { ($0.item.id, $0.showsVoiceBadge) })
+        let oldCapsules = previousCapsuleIDs
+        previousCapsuleIDs = spec.capsuleIDs
         currentSlots = spec.canvasSlots
         dimmedItemIDs = Set(spec.canvasSlots.filter(\.isDimmed).map { $0.item.id })
         let contentScale = spec.taskbarContentScale
@@ -1335,7 +1373,7 @@ final class MinimalDockCanvasView: NSView {
             } else {
                 icon = DockIconLayerShared.makeIconLayer(
                     contents: FavoriteDockVisualView.DrawingView.highResolutionIcon(
-                        for: desc.item, date: spec.calendarIconDate),
+                        for: desc.item, date: spec.calendarIconDate, showsVoiceBadge: desc.showsVoiceBadge),
                     backingScale: backingScale
                 )
                 parentLayer.addSublayer(icon)
@@ -1344,17 +1382,25 @@ final class MinimalDockCanvasView: NSView {
                 isNewIcon = true
             }
             if !isNewIcon {
-                if trashChanged, desc.item.trashIsFull != nil {
+                let previousVoiceBadge = previousVoiceBadges[id] ?? false
+                if previousVoiceBadge != desc.showsVoiceBadge {
                     icon.contents = FavoriteDockVisualView.DrawingView.highResolutionIcon(
-                        for: desc.item, date: spec.calendarIconDate)
+                        for: desc.item, date: spec.calendarIconDate, showsVoiceBadge: desc.showsVoiceBadge)
+                } else if trashChanged, desc.item.trashIsFull != nil {
+                    icon.contents = FavoriteDockVisualView.DrawingView.highResolutionIcon(
+                        for: desc.item, date: spec.calendarIconDate, showsVoiceBadge: desc.showsVoiceBadge)
                 } else if calendarDayChanged, let app = desc.item.app, CalendarLiveIcon.isCalendar(app) {
                     icon.contents = FavoriteDockVisualView.DrawingView.highResolutionIcon(
-                        for: desc.item, date: spec.calendarIconDate)
+                        for: desc.item, date: spec.calendarIconDate, showsVoiceBadge: desc.showsVoiceBadge)
                 }
             }
             let targetBounds = CGRect(x: 0, y: 0, width: iconWidth, height: iconWidth)
             if icon.bounds != targetBounds { icon.bounds = targetBounds }
             if icon.contentsScale != backingScale { icon.contentsScale = backingScale }
+
+            if spec.animateCollapse && oldCapsules.contains(id) && !desc.isHidden {
+                animateReturningIcon(icon)
+            }
 
             // Context menu / press dim overlay (same masked overlay as FavoriteDockVisualView).
             if desc.isDimmed || pressedItemID == id || pressHoldItemID == id {

@@ -135,6 +135,23 @@ enum WindowProgressValue {
 final class WindowProgressStore: ObservableObject {
     @Published private(set) var values: [String: Double] = [:]
     @Published private(set) var downloads: [BrowserDownloadTask] = []
+    #if DEBUG
+    @Published var previewDownload: BrowserDownloadTask?
+    private static let previewMusic = MusicPlayback(player: .music, title: "海边的晚风", artist: "模拟播放", isPlaying: true,
+            artwork: NSWorkspace.shared.icon(forFile: "/System/Applications/Music.app").tiffRepresentation)
+    #endif
+    var visibleDownloads: [BrowserDownloadTask] {
+        #if DEBUG
+        if let previewDownload { return [previewDownload] }
+        #endif
+        return downloads
+    }
+    func visibleMusic(_ playback: MusicPlayback?) -> MusicPlayback? {
+        #if DEBUG
+        if previewDownload != nil { return Self.previewMusic }
+        #endif
+        return playback
+    }
     private var dismissedDownloadIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "dismissedCompletedDownloads") ?? [])
     func updateDownloads(_ next: [BrowserDownloadTask]) {
         let visible = next.filter { !$0.download.isComplete || !dismissedDownloadIDs.contains($0.id) }

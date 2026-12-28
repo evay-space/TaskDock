@@ -7,8 +7,7 @@ struct FavoriteShelfMenuAction {
     let perform: (() -> Void)?
     let symbol: String?
     let children: [FavoriteShelfMenuAction]?
-    let optionTitle: String?
-    let optionPerform: (() -> Void)?
+    let quickActions: [FavoriteShelfMenuAction]
     let isSectionHeader: Bool
 
     init(
@@ -16,8 +15,7 @@ struct FavoriteShelfMenuAction {
         isEnabled: Bool = true,
         symbol: String? = nil,
         children: [FavoriteShelfMenuAction]? = nil,
-        optionTitle: String? = nil,
-        optionPerform: (() -> Void)? = nil,
+        quickActions: [FavoriteShelfMenuAction] = [],
         isSectionHeader: Bool = false,
         perform: (() -> Void)?
     ) {
@@ -26,8 +24,7 @@ struct FavoriteShelfMenuAction {
         self.perform = perform
         self.symbol = symbol
         self.children = children
-        self.optionTitle = optionTitle
-        self.optionPerform = optionPerform
+        self.quickActions = quickActions
         self.isSectionHeader = isSectionHeader
     }
 
@@ -44,6 +41,7 @@ struct FavoriteShelfMenuAction {
 
 /// Owns the mouse capture so dragging continues above and outside the panel.
 struct FavoriteShelfInteractionView: NSViewRepresentable {
+    var passthroughRange: Range<CGFloat>? = nil
     let shelfInset: CGFloat
     let shelfWidth: CGFloat
     let shelfHeight: CGFloat
@@ -53,6 +51,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
     var virtualEnterWidth: CGFloat = 0
     var virtualEnterFalloff: CGFloat = 2.0
     var isExternallyPaused: Bool = false
+    var onTaskEdgeSettle: (() -> Void)? = nil
     let onLocationChange: (CGPoint?, CGFloat) -> Void
     let itemAt: (CGPoint) -> String?
     let iconCenterForItem: (String) -> CGPoint?
@@ -78,6 +77,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
     func updateNSView(_ view: TrackingView, context: Context) { configure(view) }
 
     private func configure(_ view: TrackingView) {
+        view.passthroughRange = passthroughRange
         view.shelfInset = shelfInset
         view.shelfWidth = shelfWidth
         view.shelfHeight = shelfHeight
@@ -92,6 +92,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
                 view.resetExternalPauseState()
             }
         }
+        view.onTaskEdgeSettle = onTaskEdgeSettle
         view.onLocationChange = onLocationChange
         view.itemAt = itemAt
         view.iconCenterForItem = iconCenterForItem
@@ -114,6 +115,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
     }
 
     final class TrackingView: NSView {
+        var passthroughRange: Range<CGFloat>?
         var shelfInset: CGFloat = 0
         var shelfWidth: CGFloat = .greatestFiniteMagnitude
         var shelfHeight: CGFloat = 0
@@ -123,6 +125,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         var virtualEnterWidth: CGFloat = 0
         var virtualEnterFalloff: CGFloat = 2.0
         var isExternallyPaused: Bool = false
+        var onTaskEdgeSettle: (() -> Void)?
         var onLocationChange: ((CGPoint?, CGFloat) -> Void)?
         var itemAt: ((CGPoint) -> String?)?
         var iconCenterForItem: ((String) -> CGPoint?)?
@@ -151,6 +154,8 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         private var captureHeartbeat: Timer?
         private var preview: NSPanel?
         private var escapeMonitor: Any?
+        private var taskEdgeTimer: Timer?
+        private var taskEdgeSettled = false
         private var pendingLocation: CGPoint?
         private var pendingVirtualFalloff: CGFloat = 2.0
         private var enteredVirtualFromRealIcon = false
@@ -184,6 +189,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             let location = convert(point, from: superview)
+            if passthroughRange?.contains(location.x) == true { return nil }
             guard bounds.contains(location), shelfRect.contains(location) || itemAt?(location) != nil else { return nil }
             return self
         }
@@ -252,6 +258,10 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
                 dragging = true
                 let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
                     guard let self, self.dragging else { return }
+                    guard NSEvent.pressedMouseButtons & 1 != 0 else {
+                        self.cancelInteraction()
+                        return
+                    }
                     // Renew the controller's refresh pause even when the mouse stops in the shelf.
                     self.onExternalDragChanged?(true)
                 }
@@ -520,6 +530,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         }
 
         func cancelInteraction() {
+            resetTaskEdge()
             let wasDragging = dragging
             closeContextMenu()
             resetCapture()
@@ -533,7 +544,33 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
             }
         }
 
+        private func resetTaskEdge() {
+            taskEdgeTimer?.invalidate()
+            taskEdgeTimer = nil
+            taskEdgeSettled = false
+        }
+
+        private func settleTaskEdgeIfNeeded() {
+            guard !taskEdgeSettled, taskEdgeTimer == nil else { return }
+            let timer = Timer(timeInterval: TaskHoverDwell.delay, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.taskEdgeTimer = nil
+                    guard !self.dragging, self.contextPanel == nil, !self.isExternallyPaused,
+                          self.window != nil else { return }
+                    self.taskEdgeSettled = true
+                    self.onTaskEdgeSettle?()
+                    self.enteredVirtualFromRealIcon = false
+                    self.pendingLocation = nil
+                    self.onLocationChange?(nil, self.virtualExitFalloff)
+                }
+            }
+            taskEdgeTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+
         func resetExternalPauseState() {
+            resetTaskEdge()
             enteredVirtualFromRealIcon = false
             pendingLocation = nil
         }
@@ -541,6 +578,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
         override func mouseEntered(with event: NSEvent) { updateLocation(event) }
         override func mouseMoved(with event: NSEvent) { updateLocation(event) }
         override func mouseExited(with event: NSEvent) {
+            resetTaskEdge()
             guard contextPanel == nil, !isExternallyPaused else { return }
             enteredVirtualFromRealIcon = false
             pendingLocation = nil
@@ -556,6 +594,7 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
             let isOverRealIcon = bounds.contains(location)
                 && (shelfRect.contains(location) || itemAt?(location) != nil)
             if isOverRealIcon {
+                resetTaskEdge()
                 enteredVirtualFromRealIcon = true
                 pendingLocation = location
                 pendingVirtualFalloff = virtualExitFalloff
@@ -589,6 +628,12 @@ struct FavoriteShelfInteractionView: NSViewRepresentable {
             } else {
                 enteredVirtualFromRealIcon = false
                 pendingLocation = nil
+            }
+            if !isOverRealIcon && location.x > shelfRect.maxX && bounds.contains(location) && location.y <= shelfHeight {
+                if taskEdgeSettled { pendingLocation = nil }
+                else if pendingLocation != nil { settleTaskEdgeIfNeeded() }
+            } else if !isOverRealIcon {
+                resetTaskEdge()
             }
             let interval = FavoriteMagnificationTiming.pointerThrottleInterval(
                 screenMaxFPS: window?.screen?.maximumFramesPerSecond)

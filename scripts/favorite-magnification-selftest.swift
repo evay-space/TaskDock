@@ -3,6 +3,21 @@ import Foundation
 @main
 struct FavoriteMagnificationSelfTest {
     static func main() {
+        let timedReturn = (0...20).map { step in
+            FavoriteMagnificationTiming.progress(elapsed: Double(step) * FavoriteMagnificationTiming.dwellExitDuration / 20,
+                                                  exiting: true, afterDwell: true)
+        }
+        precondition(timedReturn.first == 0 && timedReturn.last == 1)
+        precondition(timedReturn == timedReturn.sorted() && timedReturn[1] < 0.01 && timedReturn[19] > 0.99)
+        var dwell = TaskHoverDwell()
+        precondition(!dwell.suppressesWave(over: "a", now: 10))
+        precondition(!dwell.suppressesWave(over: "a", now: 11.499))
+        precondition(dwell.suppressesWave(over: "a", now: 11.5))
+        precondition(dwell.suppressesWave(over: "a", now: 14))
+        precondition(!dwell.suppressesWave(over: "b", now: 14.1))
+        precondition(!dwell.suppressesWave(over: nil, now: 14.2))
+        precondition(!dwell.suppressesWave(over: "b", now: 20))
+
         let disabledIdle = FavoriteMagnificationLayout(count: 12, pointerX: nil,
             separatorIndices: [8], peakScale: 1)
         for x in stride(from: CGFloat(-100), through: 800, by: 2) {

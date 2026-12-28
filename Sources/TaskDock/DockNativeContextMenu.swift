@@ -1,84 +1,8 @@
 import AppKit
-import CoreServices
 import SwiftUI
 
 final class DockSubmenuPanel: NSPanel {
     override var canBecomeKey: Bool { true }
-}
-
-enum DockLoginItemsService {
-    static func resolveBundleURL(for app: FavoriteApp) -> URL? {
-        if let path = app.bundlePath, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
-            return URL(fileURLWithPath: path).standardizedFileURL
-        }
-        if let bundleID = app.bundleIdentifier,
-           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            return url.standardizedFileURL
-        }
-        return nil
-    }
-
-    static func resolveBundleURL(bundleIdentifier: String?, pid: pid_t) -> URL? {
-        if let running = NSRunningApplication(processIdentifier: pid),
-           let url = running.bundleURL {
-            return url.standardizedFileURL
-        }
-        if let bundleIdentifier,
-           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
-            return url.standardizedFileURL
-        }
-        return nil
-    }
-
-    static func isOpenAtLogin(bundleURL: URL) -> Bool {
-        let targetPath = bundleURL.standardizedFileURL.path
-        guard let list = LSSharedFileListCreate(
-            nil,
-            kLSSharedFileListSessionLoginItems.takeUnretainedValue(),
-            nil
-        )?.takeRetainedValue(),
-              let items = LSSharedFileListCopySnapshot(list, nil)?.takeRetainedValue() as? [LSSharedFileListItem] else {
-            return false
-        }
-        let flags = UInt32(kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes)
-        for item in items {
-            if let url = LSSharedFileListItemCopyResolvedURL(item, flags, nil)?.takeRetainedValue() as URL?,
-               url.standardizedFileURL.path == targetPath {
-                return true
-            }
-        }
-        return false
-    }
-
-    static func toggleOpenAtLogin(bundleURL: URL) {
-        let targetURL = bundleURL.standardizedFileURL
-        let targetPath = targetURL.path
-        guard let list = LSSharedFileListCreate(
-            nil,
-            kLSSharedFileListSessionLoginItems.takeUnretainedValue(),
-            nil
-        )?.takeRetainedValue(),
-              let items = LSSharedFileListCopySnapshot(list, nil)?.takeRetainedValue() as? [LSSharedFileListItem] else {
-            return
-        }
-        let flags = UInt32(kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes)
-        for item in items {
-            if let url = LSSharedFileListItemCopyResolvedURL(item, flags, nil)?.takeRetainedValue() as URL?,
-               url.standardizedFileURL.path == targetPath {
-                LSSharedFileListItemRemove(list, item)
-                return
-            }
-        }
-        _ = LSSharedFileListInsertItemURL(
-            list,
-            kLSSharedFileListItemLast.takeUnretainedValue(),
-            nil,
-            nil,
-            targetURL as CFURL,
-            nil,
-            nil
-        )
-    }
 }
 
 @MainActor
@@ -251,12 +175,9 @@ struct DockNativeMenuListView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredIndex: Int?
-    @State private var optionPressed = NSEvent.modifierFlags.contains(.option)
     @State private var rowRects: [Int: CGRect] = [:]
     @State private var parentWindowFrame: CGRect = .zero
     @StateObject private var submenuPresenter = DockSubmenuPresenter()
-    @State private var flagsLocalMonitor: Any?
-    @State private var flagsGlobalMonitor: Any?
 
     /// Optical weight compensation for transparent NSHostingView panels where CoreText
     /// disables stem darkening (`CGContextSetShouldSmoothFonts`), matching native `NSContextMenuItemView`.
@@ -311,12 +232,11 @@ struct DockNativeMenuListView: View {
             if let title = action.title {
                 maxText = max(maxText, (title as NSString).size(withAttributes: [.font: font]).width)
             }
-            if let alt = action.optionTitle {
-                maxText = max(maxText, (alt as NSString).size(withAttributes: [.font: font]).width)
-            }
+
         }
         let extra = (hasLeadingSymbol ? 20 : 0) + (hasSubmenu ? 18 : 0) + 32
-        return min(280, max(isSubmenu ? 164 : 176, ceil(maxText + CGFloat(extra))))
+        let minimum = actions.contains { !$0.quickActions.isEmpty } ? 242 : (isSubmenu ? 164 : 192)
+        return min(280, max(CGFloat(minimum), ceil(maxText + CGFloat(extra))))
     }
 
     private func itemForegroundColor(isHighlighted: Bool, isEnabled: Bool) -> Color {
@@ -335,18 +255,28 @@ struct DockNativeMenuListView: View {
         let width = Self.preferredWidth(for: cleanActions, isSubmenu: isSubmenu)
         let baseItemFont = colorScheme == .light ? Self.lightMenuFont : Self.darkMenuFont
 
-        VStack(alignment: .leading, spacing: 0) {
+        let rows = VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(cleanActions.enumerated()), id: \.offset) { index, action in
-                if action.isSectionHeader, let header = action.title {
+                if !action.quickActions.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(Array(action.quickActions.enumerated()), id: \.offset) { _, item in
+                            WindowLayoutButton(action: item) {
+                                submenuPresenter.closeImmediate()
+                                if let perform = item.perform { onSelect(perform) }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 4).padding(.vertical, 5)
+                    .onHover { if $0 { hoveredIndex = nil; submenuPresenter.scheduleClose() } }
+                } else if action.isSectionHeader, let header = action.title {
                     Text(header)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                        .padding(.horizontal, hasAnyLeadingSymbol ? 27 : 10)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .padding(.horizontal, 10)
                         .padding(.top, index == 0 ? 4 : 6)
                         .padding(.bottom, 3)
                 } else if let baseTitle = action.title {
-                    let useOption = optionPressed && action.optionTitle != nil && action.optionPerform != nil
-                    let displayTitle = useOption ? (action.optionTitle ?? baseTitle) : baseTitle
                     let hasChildren = (action.children?.isEmpty == false)
                     let isHighlighted = (hoveredIndex == index || submenuPresenter.activeRowIndex == index)
                         && action.isEnabled
@@ -355,8 +285,7 @@ struct DockNativeMenuListView: View {
                     Button {
                         guard action.isEnabled else { return }
                         if hasChildren { return }
-                        let perform = useOption ? action.optionPerform : action.perform
-                        guard let perform else { return }
+                        guard let perform = action.perform else { return }
                         submenuPresenter.closeImmediate()
                         onSelect(perform)
                     } label: {
@@ -372,7 +301,7 @@ struct DockNativeMenuListView: View {
                                 }
                                 .frame(width: 14, alignment: .center)
                             }
-                            Text(displayTitle)
+                            Text(baseTitle)
                                 .font(isHighlighted ? Self.highlightedMenuFont : baseItemFont)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -436,6 +365,13 @@ struct DockNativeMenuListView: View {
                 }
             }
         }
+        Group {
+            if isSubmenu && cleanActions.count > 12 {
+                ScrollView { rows.padding(.trailing, 10) }.frame(height: 312)
+            } else {
+                rows
+            }
+        }
         .padding(5)
         .frame(width: width)
         .background(
@@ -443,23 +379,31 @@ struct DockNativeMenuListView: View {
                 onHoverSubmenuSurface?(inside)
             }
         )
-        .onAppear {
-            optionPressed = NSEvent.modifierFlags.contains(.option)
-            flagsLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
-                optionPressed = event.modifierFlags.contains(.option)
-                return event
+        .onDisappear { submenuPresenter.closeImmediate() }
+    }
+}
+
+private struct WindowLayoutButton: View {
+    let action: FavoriteShelfMenuAction
+    let select: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: select) {
+            VStack(spacing: 4) {
+                Image(systemName: action.symbol ?? "rectangle")
+                    .font(.system(size: 15, weight: .medium)).frame(height: 17)
+                Text(action.title ?? "").font(.system(size: 11, weight: .medium)).lineLimit(1)
             }
-            flagsGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { event in
-                optionPressed = event.modifierFlags.contains(.option)
-            }
+            .frame(maxWidth: .infinity).frame(height: 47)
+            .foregroundStyle(hovered ? Color.white : Color.primary)
+            .background(hovered ? Color.accentColor : Color.primary.opacity(0.065),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
         }
-        .onDisappear {
-            submenuPresenter.closeImmediate()
-            if let flagsLocalMonitor { NSEvent.removeMonitor(flagsLocalMonitor) }
-            if let flagsGlobalMonitor { NSEvent.removeMonitor(flagsGlobalMonitor) }
-            flagsLocalMonitor = nil
-            flagsGlobalMonitor = nil
-        }
+        .buttonStyle(.plain)
+        .dockMenuFocusAppearance()
+        .onHover { hovered = $0 }
     }
 }
 
@@ -482,345 +426,110 @@ struct DockNativeMenuSeparator: View {
     }
 }
 
+enum WindowMenuCommand {
+    case activate(WindowModel)
+    case minimize([WindowModel])
+    case show([WindowModel])
+    case arrange(WindowModel, WindowMenuLayout)
+    case restoreFrame(WindowModel)
+}
+
 @MainActor
-enum DockNativeMenuBuilder {
-    private static func findRunningApplication(for app: FavoriteApp) -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first { running in
-            guard !running.isTerminated else { return false }
-            if let bundleID = app.bundleIdentifier {
-                return running.bundleIdentifier == bundleID
+enum TaskDockMenuBuilder {
+    typealias Item = FavoriteShelfMenuAction
+
+    static func windowMenu(
+        app: FavoriteApp, windows: [WindowModel], target: WindowModel?, appIcon: Bool,
+        isRunning: Bool, isPinned: Bool, isSingleIcon: Bool,
+        restorable: Set<String>,
+        onCommand: @escaping (WindowMenuCommand) -> Void,
+        onOpen: @escaping () -> Void, onTogglePinned: @escaping () -> Void,
+        onToggleSingleIcon: @escaping () -> Void, onClose: @escaping () -> Void,
+        onQuit: @escaping () -> Void, onPerform: @escaping (@escaping () -> Void) -> Void
+    ) -> [Item] {
+        let finder = app.bundleIdentifier == "com.apple.finder"
+        let actual = windows.filter { !$0.id.hasSuffix("-hidden-app") }
+        let selected = target.flatMap { w in actual.first { $0.id == w.id } }
+        let subject = selected ?? (actual.count == 1 ? actual.first : nil)
+        let title = subject?.taskbarDisplayTitle ?? ""
+        let header = !appIcon && !title.isEmpty ? title
+            : app.applicationName + (actual.count > 1 ? " · \(actual.count) 个窗口" : "")
+        var items: [Item] = [.sectionHeader(header)]
+        if let subject {
+            let layouts = WindowMenuLayout.allCases.map { layout in
+                Item(title: layout.label, symbol: layout.symbol, perform: { onCommand(.arrange(subject, layout)) })
             }
-            if let path = app.bundlePath {
-                return running.bundleURL?.standardizedFileURL.path == URL(fileURLWithPath: path).standardizedFileURL.path
+            items.append(Item(title: "窗口布局", quickActions: layouts, perform: nil))
+            if restorable.contains(subject.nativeWindowID) {
+                items.append(Item(title: "还原大小和位置", symbol: "arrow.uturn.backward",
+                                  perform: { onCommand(.restoreFrame(subject)) }))
             }
-            return false
-        }
-    }
-
-    private static func hideOthers(except target: NSRunningApplication) {
-        let selfPID = ProcessInfo.processInfo.processIdentifier
-        target.activate(options: [.activateIgnoringOtherApps])
-        for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
-            guard app.activationPolicy == .regular,
-                  app.processIdentifier != target.processIdentifier,
-                  app.processIdentifier != selfPID else { continue }
-            _ = app.hide()
-        }
-    }
-
-    private static func windowListSection(
-        windows: [WindowModel],
-        onSelectWindow: @escaping (WindowModel) -> Void
-    ) -> [FavoriteShelfMenuAction] {
-        guard !windows.isEmpty else { return [] }
-        let rows = windows.map { window -> FavoriteShelfMenuAction in
-            let title = window.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? window.applicationName
-                : window.title
-            let symbol: String?
-            if window.isFocused {
-                symbol = "checkmark"
-            } else if window.isMinimized {
-                symbol = "diamond.fill"
-            } else {
-                symbol = nil
+            if subject.isMinimized || subject.isAppHidden || !subject.isFocused {
+                items.append(Item(title: subject.isMinimized || subject.isAppHidden ? "恢复窗口" : "切换到此窗口",
+                                  symbol: "macwindow", perform: { onCommand(.activate(subject)) }))
             }
-            return FavoriteShelfMenuAction(
-                title: title,
-                symbol: symbol,
-                perform: { onSelectWindow(window) }
-            )
-        }
-        return rows + [.separator]
-    }
-
-    static func appMenu(
-        app: FavoriteApp,
-        appWindows: [WindowModel],
-        isPinned: Bool,
-        isFixedFinder: Bool,
-        isSingleIcon: Bool,
-        onSelectWindow: @escaping (WindowModel) -> Void,
-        onOpenApp: @escaping () -> Void,
-        onShowAllWindows: (() -> Void)?,
-        onTogglePinned: (() -> Void)?,
-        onToggleSingleIcon: @escaping () -> Void,
-        onQuitApp: @escaping () -> Void,
-        onPerformWindowAction: @escaping (@escaping () -> Void) -> Void
-    ) -> [FavoriteShelfMenuAction] {
-        if app.bundleIdentifier == "com.apple.finder" || isFixedFinder {
-            return finderMenu(
-                finderApp: app,
-                finderWindows: appWindows,
-                isSingleIcon: isSingleIcon,
-                onSelectWindow: onSelectWindow,
-                onOpenFinder: onOpenApp,
-                onShowAllWindows: onShowAllWindows,
-                onToggleSingleIcon: onToggleSingleIcon,
-                onPerformWindowAction: onPerformWindowAction
-            )
-        }
-
-        var actions: [FavoriteShelfMenuAction] = []
-        actions += windowListSection(windows: appWindows, onSelectWindow: onSelectWindow)
-
-        // 选项 ▸ 子菜单
-        let bundleURL = DockLoginItemsService.resolveBundleURL(for: app)
-        var optionChildren: [FavoriteShelfMenuAction] = []
-        if let onTogglePinned {
-            optionChildren.append(FavoriteShelfMenuAction(
-                title: isPinned ? "从程序坞中移除" : "在程序坞中保留",
-                perform: onTogglePinned
-            ))
-        }
-        if let bundleURL {
-            let openAtLogin = DockLoginItemsService.isOpenAtLogin(bundleURL: bundleURL)
-            optionChildren.append(FavoriteShelfMenuAction(
-                title: "登录时打开",
-                symbol: openAtLogin ? "checkmark" : nil,
-                perform: { DockLoginItemsService.toggleOpenAtLogin(bundleURL: bundleURL) }
-            ))
-            optionChildren.append(FavoriteShelfMenuAction(
-                title: "在访达中显示",
-                perform: {
-                    onPerformWindowAction {
-                        NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
-                    }
-                }
-            ))
-        }
-        optionChildren.append(.separator)
-        optionChildren.append(FavoriteShelfMenuAction(
-            title: "显示为单图标",
-            symbol: isSingleIcon ? "checkmark" : nil,
-            perform: onToggleSingleIcon
-        ))
-
-        actions.append(.submenu(title: "选项", children: optionChildren))
-        actions.append(.separator)
-
-        if let running = findRunningApplication(for: app) {
-            actions.append(FavoriteShelfMenuAction(
-                title: "显示所有窗口",
-                perform: {
-                    if let onShowAllWindows {
-                        onShowAllWindows()
-                    } else {
-                        onOpenApp()
-                    }
-                }
-            ))
-            let isHidden = running.isHidden
-            actions.append(FavoriteShelfMenuAction(
-                title: isHidden ? "显示" : "隐藏",
-                optionTitle: "隐藏其他",
-                optionPerform: { hideOthers(except: running) },
-                perform: {
-                    if isHidden {
-                        _ = running.unhide()
-                        running.activate(options: [.activateIgnoringOtherApps])
-                    } else {
-                        _ = running.hide()
-                    }
-                }
-            ))
-            actions.append(FavoriteShelfMenuAction(
-                title: "退出",
-                optionTitle: "强制退出",
-                optionPerform: { _ = running.forceTerminate() },
-                perform: onQuitApp
-            ))
-        } else {
-            actions.append(FavoriteShelfMenuAction(
-                title: "打开",
-                perform: onOpenApp
-            ))
-        }
-
-        return actions
-    }
-
-    private static func finderMenu(
-        finderApp: FavoriteApp,
-        finderWindows: [WindowModel],
-        isSingleIcon: Bool,
-        onSelectWindow: @escaping (WindowModel) -> Void,
-        onOpenFinder: @escaping () -> Void,
-        onShowAllWindows: (() -> Void)?,
-        onToggleSingleIcon: @escaping () -> Void,
-        onPerformWindowAction: @escaping (@escaping () -> Void) -> Void
-    ) -> [FavoriteShelfMenuAction] {
-        var actions: [FavoriteShelfMenuAction] = []
-        actions += windowListSection(windows: finderWindows, onSelectWindow: onSelectWindow)
-
-        actions.append(FavoriteShelfMenuAction(
-            title: "新建访达窗口",
-            perform: {
-                onPerformWindowAction {
-                    NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser)
-                }
+            if !subject.isMinimized && !subject.isAppHidden {
+                items.append(Item(title: "最小化窗口", symbol: "minus.rectangle",
+                                  perform: { onCommand(.minimize([subject])) }))
             }
-        ))
-
-        let sidebarFavorites = FinderSidebarFavoritesService.favorites()
-        if !sidebarFavorites.isEmpty {
-            actions.append(.separator)
-            for entry in sidebarFavorites {
-                actions.append(FavoriteShelfMenuAction(
-                    title: entry.url == nil ? "\(entry.name)（不可用）" : entry.name,
-                    isEnabled: entry.url != nil,
-                    perform: {
-                        if let url = entry.url {
-                            onPerformWindowAction { NSWorkspace.shared.open(url) }
-                        }
-                    }
-                ))
+            let others = actual.filter { $0.nativeWindowID != subject.nativeWindowID && !$0.isMinimized && !$0.isAppHidden }
+            if !others.isEmpty {
+                items.append(Item(title: "最小化同应用其他窗口", symbol: "rectangle.on.rectangle",
+                                  perform: { onCommand(.minimize(others)) }))
+            }
+        } else if actual.isEmpty && !finder {
+            items.append(Item(title: isRunning ? "打开主窗口" : "打开应用", symbol: "arrow.up.forward.app", perform: onOpen))
+        }
+        if appIcon && app.id == WindowModel.weChatKey && !actual.contains(where: { $0.minimalGroupKey == app.id }) && !actual.isEmpty {
+            items.append(Item(title: "打开微信主窗口", symbol: "macwindow", perform: onOpen))
+        }
+        if actual.count > 1 {
+            let choices = actual.map { window in
+                Item(title: window.taskbarDisplayTitle.isEmpty ? window.applicationName : window.taskbarDisplayTitle,
+                     symbol: window.isFocused ? "checkmark" : (window.isMinimized ? "minus.rectangle" : "macwindow"),
+                     perform: { onCommand(.activate(window)) })
+            }
+            items.append(Item(title: "切换窗口（\(actual.count)）", symbol: "square.stack", children: choices, perform: nil))
+            if selected == nil {
+                let visible = actual.filter { !$0.isMinimized && !$0.isAppHidden }
+                if !visible.isEmpty {
+                    items.append(Item(title: "全部最小化", symbol: "minus.rectangle",
+                                      perform: { onCommand(.minimize(visible)) }))
+                }
+                items.append(Item(title: "全部显示", symbol: "rectangle.stack", perform: { onCommand(.show(actual)) }))
             }
         }
-
-        actions.append(.separator)
-        actions.append(.submenu(title: "选项", children: [
-            FavoriteShelfMenuAction(
-                title: "显示为单图标",
-                symbol: isSingleIcon ? "checkmark" : nil,
-                perform: onToggleSingleIcon
-            )
-        ]))
-        actions.append(.separator)
-
-        actions.append(FavoriteShelfMenuAction(
-            title: "显示所有窗口",
-            perform: {
-                if let onShowAllWindows {
-                    onShowAllWindows()
-                } else {
-                    onOpenFinder()
-                }
+        if finder && appIcon {
+            items.append(Item(title: "打开个人文件夹", symbol: "house", perform: {
+                onPerform { NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser) }
+            }))
+            let folders = FinderSidebarFavoritesService.favorites().compactMap { entry -> Item? in
+                guard let url = entry.url else { return nil }
+                return Item(title: entry.name, symbol: "folder", perform: { onPerform { NSWorkspace.shared.open(url) } })
             }
-        ))
-
-        if let running = findRunningApplication(for: finderApp) {
-            let isHidden = running.isHidden
-            actions.append(FavoriteShelfMenuAction(
-                title: isHidden ? "显示" : "隐藏",
-                optionTitle: "隐藏其他",
-                optionPerform: { hideOthers(except: running) },
-                perform: {
-                    if isHidden {
-                        _ = running.unhide()
-                        running.activate(options: [.activateIgnoringOtherApps])
-                    } else {
-                        _ = running.hide()
-                    }
-                }
-            ))
-            actions.append(FavoriteShelfMenuAction(
-                title: "重新开启",
-                perform: {
-                    _ = running.terminate()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        onOpenFinder()
-                    }
-                }
-            ))
-        }
-
-        return actions
-    }
-
-    static func taskWindowMenu(
-        window: WindowModel,
-        groupWindows: [WindowModel],
-        isCollapsedGroup: Bool,
-        isPinned: Bool,
-        isSingleIcon: Bool,
-        onSelectWindow: @escaping (WindowModel) -> Void,
-        onTogglePinned: @escaping () -> Void,
-        onToggleSingleIcon: @escaping () -> Void,
-        onBlockWindowType: @escaping () -> Void,
-        onShowAllWindows: @escaping () -> Void,
-        onCloseWindowOrGroup: @escaping () -> Void,
-        onQuitApp: @escaping () -> Void,
-        onPerformWindowAction: @escaping (@escaping () -> Void) -> Void
-    ) -> [FavoriteShelfMenuAction] {
-        var actions: [FavoriteShelfMenuAction] = []
-        if isCollapsedGroup && groupWindows.count > 1 {
-            actions += windowListSection(windows: groupWindows, onSelectWindow: onSelectWindow)
-        }
-
-        if !window.isTrashWindow {
-            var optionChildren: [FavoriteShelfMenuAction] = [
-                FavoriteShelfMenuAction(
-                    title: isPinned ? "从程序坞中移除" : "在程序坞中保留",
-                    perform: onTogglePinned
-                )
-            ]
-            if let bundleURL = DockLoginItemsService.resolveBundleURL(
-                bundleIdentifier: window.bundleIdentifier,
-                pid: window.pid
-            ) {
-                let openAtLogin = DockLoginItemsService.isOpenAtLogin(bundleURL: bundleURL)
-                optionChildren.append(FavoriteShelfMenuAction(
-                    title: "登录时打开",
-                    symbol: openAtLogin ? "checkmark" : nil,
-                    perform: { DockLoginItemsService.toggleOpenAtLogin(bundleURL: bundleURL) }
-                ))
-                optionChildren.append(FavoriteShelfMenuAction(
-                    title: "在访达中显示",
-                    perform: {
-                        onPerformWindowAction {
-                            NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
-                        }
-                    }
-                ))
+            if !folders.isEmpty {
+                items.append(Item(title: "访达收藏夹", symbol: "folder", children: folders, perform: nil))
             }
-            optionChildren.append(.separator)
-            optionChildren.append(FavoriteShelfMenuAction(
-                title: "显示为单图标",
-                symbol: isSingleIcon ? "checkmark" : nil,
-                perform: onToggleSingleIcon
-            ))
-            actions.append(.submenu(title: "选项", children: optionChildren))
-            actions.append(.separator)
         }
-
-        actions.append(FavoriteShelfMenuAction(title: "显示所有窗口", perform: onShowAllWindows))
-
-        if let running = NSRunningApplication(processIdentifier: window.pid), !running.isTerminated {
-            let isHidden = running.isHidden
-            actions.append(FavoriteShelfMenuAction(
-                title: isHidden ? "显示" : "隐藏",
-                optionTitle: "隐藏其他",
-                optionPerform: { hideOthers(except: running) },
-                perform: {
-                    if isHidden {
-                        _ = running.unhide()
-                        running.activate(options: [.activateIgnoringOtherApps])
-                    } else {
-                        _ = running.hide()
-                    }
-                }
-            ))
-            actions.append(FavoriteShelfMenuAction(
-                title: isCollapsedGroup ? "关闭所有窗口" : "关闭窗口",
-                perform: onCloseWindowOrGroup
-            ))
-            if window.bundleIdentifier != "com.apple.finder" && !window.isTrashWindow {
-                actions.append(FavoriteShelfMenuAction(
-                    title: "退出",
-                    optionTitle: "强制退出",
-                    optionPerform: { _ = running.forceTerminate() },
-                    perform: onQuitApp
-                ))
-            }
-        } else {
-            actions.append(FavoriteShelfMenuAction(
-                title: isCollapsedGroup ? "关闭所有窗口" : "关闭窗口",
-                perform: onCloseWindowOrGroup
-            ))
+        items.append(.separator)
+        if !finder {
+            items.append(Item(title: isPinned ? "取消收藏" : "加入任务栏收藏", symbol: isPinned ? "star.fill" : "star",
+                              perform: onTogglePinned))
         }
-
-        return actions
+        let auxiliary = !appIcon && actual.first?.minimalGroupKey == WindowModel.weChatAuxiliaryKey
+        if !auxiliary && !windows.contains(where: \.isUURemoteSession) {
+            items.append(Item(title: isSingleIcon ? "取消单图标显示" : "显示为单图标",
+                              symbol: isSingleIcon ? "checkmark.square" : "square", perform: onToggleSingleIcon))
+        }
+        items.append(.separator)
+        if !actual.isEmpty && (!appIcon || subject != nil) {
+            let closeTitle = subject?.finderTab != nil ? "关闭此标签页" : (subject == nil ? "关闭该窗口组" : "关闭此窗口")
+            items.append(Item(title: closeTitle, symbol: "xmark.rectangle", perform: onClose))
+        }
+        if appIcon && isRunning && !finder {
+            items.append(Item(title: "退出 " + app.applicationName, symbol: "power", perform: onQuit))
+        }
+        return items
     }
 
     static func applicationsMenu(
@@ -844,7 +553,7 @@ enum DockNativeMenuBuilder {
     ) -> [FavoriteShelfMenuAction] {
         var actions: [FavoriteShelfMenuAction] = []
         if let trashWindow {
-            actions += windowListSection(windows: [trashWindow], onSelectWindow: onSelectWindow)
+            actions.append(Item(title: trashWindow.title, symbol: "macwindow", perform: { onSelectWindow(trashWindow) }))
         }
         actions.append(FavoriteShelfMenuAction(title: "打开", perform: onOpen))
         actions.append(.separator)

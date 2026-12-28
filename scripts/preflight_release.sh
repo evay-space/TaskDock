@@ -2,6 +2,8 @@
 set -euo pipefail
 
 PROJECT_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
+source "$PROJECT_ROOT/scripts/taskdock-signing.sh"
+IDENTITY="$(taskdock_signing_identity)"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PROJECT_ROOT/AppBundle/TaskDock.app/Contents/Info.plist")"
 BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PROJECT_ROOT/AppBundle/TaskDock.app/Contents/Info.plist")"
 OUTPUT_DIRECTORY="${TASKDOCK_OUTPUT_DIRECTORY:-$PROJECT_ROOT/dist}"
@@ -61,11 +63,9 @@ if [[ -f "$ICON_SOURCE" ]]; then
   iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/TaskDock.icns"
 fi
 
-IDENTITY="${TASKDOCK_SIGNING_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk -F '"' '/Apple Development/ { print $2; exit }')}"
-[[ -n "$IDENTITY" ]] || IDENTITY='-'
 taskdock_sign_browser_bridge "$APP" "$IDENTITY"
 codesign --force --sign "$IDENTITY" --timestamp=none "$APP"
-codesign --verify --deep --strict "$APP"
+taskdock_verify_identity "$APP"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" == "$VERSION" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")" == "$BUILD" ]]
 

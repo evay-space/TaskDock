@@ -4,6 +4,15 @@ import Foundation
         func title(_ raw: String, _ app: String = "com.microsoft.edgemac", note: String? = nil) -> String {
             WindowDisplayTitle.resolve(rawTitle: raw, applicationName: "备忘录", bundleIdentifier: app, selectedNoteTitle: note)
         }
+        precondition(WindowDisplayTitle.isSettings("通用", app: "示例", bundle: nil, identifier: "ExamplePreferencesWindow"))
+        precondition(WindowDisplayTitle.isSettings("外观", app: "示例", bundle: nil, toolbarLabels: ["通用", "外观", "高级"]))
+        precondition(WindowDisplayTitle.isSettings("个人资料", app: "Edge", bundle: nil, document: "edge://settings/profiles"))
+        precondition(WindowDisplayTitle.isSettings("General", app: "Example", bundle: nil, identifier: "SettingsWindowController"))
+        precondition(WindowDisplayTitle.isSettings("隐私", app: "系统设置", bundle: "com.apple.systempreferences"))
+        precondition(WindowDisplayTitle.isSettings("示例偏好设置 — 高级", app: "示例", bundle: nil))
+        precondition(!WindowDisplayTitle.isSettings("通用", app: "示例", bundle: nil))
+        precondition(!WindowDisplayTitle.isSettings("设置", app: "访达", bundle: "com.apple.finder", document: "file:///Desktop/Settings"))
+        precondition(!WindowDisplayTitle.isSettings("如何设置通知", app: "示例", bundle: nil))
         precondition(title("iCloud全部 – 23个备忘录", "com.apple.Notes", note: "项目安排") == "项目安排")
         precondition(title("iCloud全部 – 23个备忘录", "com.apple.Notes") == "iCloud全部")
         precondition(title("All iCloud – 23 notes", "com.apple.Notes") == "All iCloud")

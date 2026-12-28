@@ -45,3 +45,14 @@ public struct BrowserDownloadTask: Identifiable, Equatable {
         return "正在下载，大小未知"
     }
 }
+
+#if DEBUG
+extension BrowserDownloadTask {
+    public static func capsulePreview(percent: Int64) -> Self {
+        Self(browser: .edge, profile: "taskdock-preview",
+             download: BrowserDownloadRecord(id: 0, filename: "设计素材.zip",
+                receivedBytes: percent, totalBytes: 100, paused: false, complete: false,
+                localPath: nil, completedAt: nil))
+    }
+}
+#endif

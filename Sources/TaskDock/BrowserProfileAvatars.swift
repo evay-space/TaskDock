@@ -168,21 +168,30 @@ struct BrowserProfileAvatarBadge: View, Equatable {
     var body: some View {
         if let image = NSImage(data: avatar.imageData), image.isValid {
             Image(nsImage: image).resizable().scaledToFill()
-                .frame(width: size, height: size)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.92), lineWidth: max(0.75, size * 0.085)))
-                .shadow(color: .black.opacity(0.25), radius: size * 0.08, y: 0.5)
-                .allowsHitTesting(false)
+                .taskBadgeSurface(size)
                 .accessibilityHidden(true)
         }
     }
 }
 
 extension View {
-    func browserProfileAvatar(_ avatar: BrowserProfileAvatar?, iconSize: CGFloat) -> some View {
+    func taskBadgeSurface(_ size: CGFloat) -> some View {
+        frame(width: size, height: size)
+            .clipShape(Circle())
+            .overlay(Circle().strokeBorder(.white, lineWidth: TaskbarItemSizing.badgeBorder(size)))
+            .allowsHitTesting(false)
+    }
+
+    func taskCornerBadge<Badge: View>(iconSize: CGFloat, @ViewBuilder content: (CGFloat) -> Badge) -> some View {
         overlay(alignment: .bottomTrailing) {
+            content(iconSize * TaskbarItemSizing.cornerBadgeScale)
+        }
+    }
+
+    func browserProfileAvatar(_ avatar: BrowserProfileAvatar?, iconSize: CGFloat) -> some View {
+        taskCornerBadge(iconSize: iconSize) { size in
             if let avatar {
-                BrowserProfileAvatarBadge(avatar: avatar, size: iconSize * 0.42)
+                BrowserProfileAvatarBadge(avatar: avatar, size: size)
                     .equatable()
             }
         }

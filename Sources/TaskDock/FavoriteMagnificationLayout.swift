@@ -1,9 +1,24 @@
 import CoreGraphics
 import Foundation
 
+struct TaskHoverDwell {
+    static let delay: TimeInterval = 1.5
+    private var item: String?
+    private var enteredAt: TimeInterval = 0
+
+    mutating func suppressesWave(over id: String?, now: TimeInterval) -> Bool {
+        if item != id {
+            item = id
+            enteredAt = now
+        }
+        return id != nil && now - enteredAt >= Self.delay
+    }
+}
+
 enum FavoriteMagnificationTiming {
     static let entryDuration: TimeInterval = 0.18
     static let exitDuration: TimeInterval = 0.14
+    static let dwellExitDuration: TimeInterval = 0.26
     static let maxPointerThrottleFPS: Int = 240
 
     static func pointerThrottleInterval(screenMaxFPS: Int?) -> TimeInterval {
@@ -11,10 +26,13 @@ enum FavoriteMagnificationTiming {
         return 1.0 / Double(min(fps * 2, maxPointerThrottleFPS))
     }
 
-    static func progress(elapsed: TimeInterval, exiting: Bool) -> CGFloat {
+    static func progress(elapsed: TimeInterval, exiting: Bool, afterDwell: Bool = false) -> CGFloat {
+        if exiting && afterDwell {
+            let t = CGFloat(min(1, max(0, elapsed / dwellExitDuration)))
+            return t * t * (3 - 2 * t)
+        }
         let duration = exiting ? exitDuration : entryDuration
-        let linear = CGFloat(min(1, max(0, elapsed / duration)))
-        return exiting ? 1 - pow(1 - linear, 3) : linear * linear * (3 - 2 * linear)
+        return CGFloat(min(1, max(0, elapsed / duration)))
     }
 }
 

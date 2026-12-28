@@ -70,6 +70,37 @@ final class AXWindowService {
         "com.openai.codex": ["computer use", "computer use controls"]
     ]
 
+    private var settingsCache: [String: (title: String, result: Bool, checked: TimeInterval)] = [:]
+
+    private func settingsWindow(_ window: AXUIElement, key: String, title: String, app: String, bundle: String?) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = settingsCache[key], cached.title == title, now - cached.checked < 5 {
+            return cached.result
+        }
+        // Read metadata once per window, never the contents of a document or web page.
+        let identifier = copyAttribute(window, kAXIdentifierAttribute) as? String ?? ""
+        let document = copyAttribute(window, kAXDocumentAttribute) as? String ?? ""
+        var result = WindowDisplayTitle.isSettings(title, app: app, bundle: bundle,
+            identifier: identifier, document: document)
+        if !result, WindowDisplayTitle.isPaneTitle(title),
+           let children = copyAttribute(window, kAXChildrenAttribute) as? [AXUIElement] {
+            for child in children.prefix(12) {
+                guard copyAttribute(child, kAXRoleAttribute) as? String == kAXToolbarRole else { continue }
+                let toolbarID = copyAttribute(child, kAXIdentifierAttribute) as? String ?? ""
+                let buttons = copyAttribute(child, kAXChildrenAttribute) as? [AXUIElement] ?? []
+                let labels = buttons.prefix(14).compactMap {
+                    (copyAttribute($0, kAXTitleAttribute) as? String)
+                        ?? (copyAttribute($0, kAXDescriptionAttribute) as? String)
+                }
+                result = WindowDisplayTitle.isSettings(title, app: app, bundle: bundle,
+                    identifier: toolbarID, document: document, toolbarLabels: labels)
+                break
+            }
+        }
+        settingsCache[key] = (title, result, now)
+        return result
+    }
+
     func enumerateWindows(
         excludingPID: pid_t,
         showHiddenApps: Bool,
@@ -82,7 +113,9 @@ final class AXWindowService {
         var result: [WindowModel] = []
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
-        let runningApps = NSWorkspace.shared.runningApplications
+        let allApps = NSWorkspace.shared.runningApplications
+        let hasWeApp = allApps.contains { $0.bundleIdentifier == "com.tencent.flue.WeApp" }
+        let runningApps = allApps
             .filter {
                 $0.processIdentifier != excludingPID &&
                 !WindowFilterRules.shouldIgnoreApplication(bundleIdentifier: $0.bundleIdentifier) &&
@@ -146,6 +179,7 @@ final class AXWindowService {
             }
             if displayableWindows.isEmpty {
                 if showHiddenApps,
+                   app.bundleIdentifier != "com.tencent.flue.WeApp",
                    app.isHidden,
                    app.bundleIdentifier != "com.apple.finder",
                    hiddenPIDsWithRealCGWindows().contains(pid) {
@@ -242,6 +276,8 @@ final class AXWindowService {
                 } else {
                     entries = [(nil, title, true, windowIsTrash)]
                 }
+                let settingsPanel = !windowIsTrash && tabDetails.isEmpty && settingsWindow(axWindow,
+                    key: runtimeKey, title: title, app: applicationName, bundle: app.bundleIdentifier)
                 for (tabIndex, entry) in entries.enumerated() {
                     let tab = entry.tab
                     let selected = entry.selected
@@ -264,6 +300,10 @@ final class AXWindowService {
                         isMain: main && selected,
                         axWindow: axWindow,
                         finderTab: tab,
+                        isSettingsWindow: settingsPanel,
+                        isAppHidden: app.isHidden,
+                        isWeChatMiniProgram: isMiniProgram(axWindow, bundle: app.bundleIdentifier,
+                            title: itemTitle, subrole: subrole, hasWeApp: hasWeApp),
                         isTrashWindow: entry.isTrash,
                         uuRemoteMetrics: uuRemoteSession?.metrics
                     )
@@ -274,6 +314,8 @@ final class AXWindowService {
                 $0.order == $1.order ? $0.tabIndex < $1.tabIndex : $0.order < $1.order
             }.map(\.model))
         }
+        let liveKeys = Set(result.map(\.nativeWindowID))
+        settingsCache = settingsCache.filter { liveKeys.contains($0.key) }
         return result
     }
 
@@ -908,13 +950,33 @@ final class AXWindowService {
         reservedWindowFrames.removeAll()
     }
 
-    func showAllWindows(for pid: pid_t, from windows: [WindowModel]) {
-        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
-        _ = app.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
-        for window in windows where window.pid == pid {
-            if window.isMinimized { setAttribute(window.axWindow, kAXMinimizedAttribute, value: false as CFBoolean) }
-            _ = performAction(window.axWindow, kAXRaiseAction)
+    func applyMenuFrame(_ target: CGRect, to window: WindowModel) -> CGRect? {
+        let element = window.axWindow
+        guard (copyAttribute(element, "AXFullScreen") as? Bool) != true,
+              let original = windowFrame(element), !target.isEmpty else { return nil }
+        activeWindowLifts[window.id] = nil
+        reservedWindowFrames[window.id] = nil
+        activeStandardRetractions[window.nativeWindowID] = nil
+        standardAdjustedFrames[window.nativeWindowID] = nil
+        // A large window can be clamped at its old position. Shrink before moving,
+        // then grow at the destination where the full work area is available.
+        func resize(_ size: CGSize) -> Bool {
+            var size = size
+            guard let value = AXValueCreate(.cgSize, &size) else { return false }
+            return setAttribute(element, kAXSizeAttribute, value: value)
         }
+        let intermediate = CGSize(width: min(original.width, target.width),
+                                  height: min(original.height, target.height))
+        if intermediate != original.size && !resize(intermediate) { return nil }
+        if target.origin != original.origin {
+            var position = target.origin
+            if let value = AXValueCreate(.cgPoint, &position) {
+                _ = setAttribute(element, kAXPositionAttribute, value: value)
+            }
+        }
+        if intermediate != target.size { _ = resize(target.size) }
+        guard let applied = windowFrame(element) else { return nil }
+        return WindowSpaceReservationGeometry.approximatelyEqual(original, applied, tolerance: 1) ? nil : applied
     }
 
     @discardableResult
@@ -1086,8 +1148,24 @@ final class AXWindowService {
         return performAction(tab, kAXPressAction)
     }
 
+    private func isMiniProgram(_ window: AXUIElement, bundle: String?, title: String,
+                               subrole: String?, hasWeApp: Bool) -> Bool {
+        guard let bundle, bundle == "com.tencent.xinWeChat" || bundle == "com.tencent.flue.WeChatAppEx"
+                || bundle == "com.tencent.flue.WeApp" else { return false }
+        let identifier = copyAttribute(window, kAXIdentifierAttribute) as? String
+        if WeChatMiniProgramPolicy.matches(bundle: bundle, title: title, identifier: identifier) { return true }
+        // WeChat also hosts mini programs in untitled-by-role, frameless portrait windows.
+        guard hasWeApp, bundle == "com.tencent.xinWeChat", subrole == kAXStandardWindowSubrole,
+              identifier?.isEmpty != false, !title.isEmpty, !["微信", "WeChat"].contains(title),
+              !title.hasPrefix("语音聊天"), !title.hasPrefix("视频聊天"),
+              let frame = windowFrame(window), frame.width >= 250, frame.height >= frame.width * 1.25,
+              let children = copyAttribute(window, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        return children.isEmpty
+    }
+
     private static func isEligibleAccessoryApplication(_ app: NSRunningApplication) -> Bool {
         guard app.activationPolicy == .accessory else { return false }
+        if app.bundleIdentifier == "com.tencent.flue.WeApp" { return true }
         if let bundleID = app.bundleIdentifier, bundleID.hasPrefix("com.apple.") {
             return false
         }

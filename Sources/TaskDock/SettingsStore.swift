@@ -82,6 +82,9 @@ final class SettingsStore: ObservableObject {
     @Published var taskbarBackgroundTransparency: Double {
         didSet { defaults.set(taskbarBackgroundTransparency, forKey: taskbarBackgroundTransparencyKey) }
     }
+    @Published var weChatBadgeBeforeTitle: Bool {
+        didSet { defaults.set(weChatBadgeBeforeTitle, forKey: "taskdock.weChatBadgeBeforeTitle") }
+    }
     @Published var taskbarItemWidthMode: TaskbarItemWidthMode { didSet { save() } }
     @Published var taskbarItemMaximumWidth: CGFloat { didSet { save() } }
     @Published var taskbarItemFontSize: CGFloat { didSet { save() } }
@@ -90,6 +93,13 @@ final class SettingsStore: ObservableObject {
         didSet { favoriteMagnificationEnabled = favoriteMagnificationScale > 1.001; save() }
     }
     @Published var taskbarCollapseSameAppWindows: Bool { didSet { save() } }
+    @Published var syncthingCapsuleEnabled: Bool {
+        didSet { defaults.set(syncthingCapsuleEnabled, forKey: Self.syncthingCapsuleEnabledKey) }
+    }
+    @Published var smsUnavailable = false
+    @Published var smsCodeEnabled: Bool {
+        didSet { defaults.set(smsCodeEnabled, forKey: "taskdock.smsCodeEnabled") }
+    }
     @Published var musicPlaybackEnabled: Bool {
         didSet { defaults.set(musicPlaybackEnabled, forKey: Self.musicPlaybackEnabledKey) }
     }
@@ -140,6 +150,7 @@ final class SettingsStore: ObservableObject {
     private let favoriteMagnificationEnabledKey = "taskdock.favoriteMagnificationEnabled"
     private let favoriteMagnificationScaleKey = "taskdock.favoriteMagnificationScale"
     private let taskbarCollapseSameAppWindowsKey = "taskdock.taskbarCollapseSameAppWindows"
+    static let syncthingCapsuleEnabledKey = "taskdock.syncthingCapsuleEnabled"
     static let musicPlaybackEnabledKey = "taskdock.musicPlaybackEnabled"
     private let toggleModifierKey = "taskdock.toggleModifier"
     private let appOrderKey = "taskdock.appOrder"
@@ -196,6 +207,7 @@ final class SettingsStore: ObservableObject {
         let savedBackgroundTransparency = defaults.object(forKey: taskbarBackgroundTransparencyKey) as? Double ?? 0
         taskbarBackgroundTransparency = savedBackgroundTransparency.isFinite
             ? min(max(savedBackgroundTransparency, 0), 1) : 0
+        weChatBadgeBeforeTitle = defaults.bool(forKey: "taskdock.weChatBadgeBeforeTitle")
         taskbarItemWidthMode = TaskbarItemWidthMode(rawValue: defaults.string(forKey: taskbarItemWidthModeKey) ?? "adaptive") ?? .adaptive
         let widthRange = TaskbarItemSizing.maximumWidthRange
         let storedWidth = defaults.object(forKey: taskbarItemMaximumWidthKey) as? Double
@@ -210,6 +222,8 @@ final class SettingsStore: ObservableObject {
         favoriteMagnificationScale = savedMagnificationScale.isFinite
             ? min(max(CGFloat(savedMagnificationScale), 1.0), 2.4) : 2.0
         taskbarCollapseSameAppWindows = defaults.bool(forKey: taskbarCollapseSameAppWindowsKey)
+        syncthingCapsuleEnabled = defaults.object(forKey: Self.syncthingCapsuleEnabledKey) as? Bool ?? true
+        smsCodeEnabled = defaults.bool(forKey: "taskdock.smsCodeEnabled")
         musicPlaybackEnabled = defaults.object(forKey: Self.musicPlaybackEnabledKey) as? Bool ?? true
         toggleModifier = TaskbarToggleModifier(rawValue: defaults.string(forKey: toggleModifierKey) ?? "option") ?? .option
         var seenAppKeys = Set<String>()
@@ -297,10 +311,36 @@ final class SettingsStore: ObservableObject {
         appOrder = nextOrder
     }
 
+    func taskbarWidths(for window: WindowModel, scale: CGFloat, bare: Bool,
+                       hasProgress: Bool) -> (base: CGFloat, preferred: CGFloat) {
+        let title = window.taskbarDisplayTitle
+        return TaskbarItemSizing.windowWidths(title: title, fontSize: taskbarItemFontSize,
+            scale: scale, marked: window.isSettingsWindow || (weChatBadgeBeforeTitle && window.weChatBadge != nil), bare: bare, progress: hasProgress,
+            maximum: taskbarItemMaximumWidth, fixed: taskbarItemWidthMode == .fixed)
+    }
+
     func taskbarWindowWidth(title: String, scale: CGFloat) -> CGFloat {
         if taskbarItemWidthMode == .fixed { return taskbarItemMaximumWidth * scale }
         return TaskbarItemSizing.adaptiveWidth(title: title, fontSize: taskbarItemFontSize, scale: scale,
             maximumWidth: taskbarItemMaximumWidth)
+    }
+
+    // Keep one drag/order key for the launcher and its windows.
+    func needsGroupLauncher(_ key: String, windows: [WindowModel]) -> Bool {
+        guard key != WindowModel.weChatAuxiliaryKey, key != WindowModel.weChatKey,
+              !singleIconAppIDs.contains(key) else { return false }
+        return windows.count > 1 || windows.contains(where: \.isUURemoteSession)
+    }
+
+    func minimalFavorites(for windows: [WindowModel]) -> [FavoriteApp] {
+        var favorites = displayedFavoriteApps
+        let key = WindowModel.weChatKey
+        if windows.contains(where: { $0.minimalGroupKey == WindowModel.weChatAuxiliaryKey }),
+           !favorites.contains(where: { $0.id == key }) {
+            favorites.append(FavoriteApp(id: key, bundleIdentifier: key, applicationName: "微信",
+                bundlePath: NSWorkspace.shared.urlForApplication(withBundleIdentifier: key)?.path))
+        }
+        return favorites
     }
 
     func orderedMinimalAppKeys(with runningKeys: [String]) -> [String] {
@@ -309,6 +349,14 @@ final class SettingsStore: ObservableObject {
         if let idx = ordered.firstIndex(of: "com.apple.finder"), idx != 0 {
             ordered.remove(at: idx)
             ordered.insert("com.apple.finder", at: 0)
+        }
+        if let aux = ordered.firstIndex(of: WindowModel.weChatAuxiliaryKey) {
+            ordered.remove(at: aux)
+            if let main = ordered.firstIndex(of: WindowModel.weChatKey) {
+                ordered.insert(WindowModel.weChatAuxiliaryKey, at: main + 1)
+            } else {
+                ordered.insert(contentsOf: [WindowModel.weChatKey, WindowModel.weChatAuxiliaryKey], at: aux)
+            }
         }
         return ordered
     }
@@ -320,7 +368,7 @@ final class SettingsStore: ObservableObject {
     }
 
     func applyMinimalVisibleAppOrder(_ keys: [String]) {
-        let next = MinimalAppOrder.replacingVisible(saved: minimalAppOrder, with: keys)
+        let next = MinimalAppOrder.replacingVisible(saved: minimalAppOrder, with: keys.filter { $0 != WindowModel.weChatAuxiliaryKey })
         if next != minimalAppOrder { minimalAppOrder = next }
     }
 
@@ -595,19 +643,23 @@ final class SettingsStore: ObservableObject {
 
     func minimalShortcutTargets(windows: [WindowModel], autoCollapsed: Set<String> = []) -> [MinimalShortcutTarget] {
         let ordered = orderedWindows(windows)
-        let grouped = Dictionary(grouping: ordered, by: \.appKey)
+        let grouped = Dictionary(grouping: ordered, by: \.minimalGroupKey)
         var seen = Set<String>()
         let groups: [(id: String, windows: [WindowModel])] = ordered.compactMap { window in
-            guard seen.insert(window.appKey).inserted,
-                  let groupedWindows = grouped[window.appKey] else { return nil }
-            return (window.appKey, groupedWindows)
+            guard seen.insert(window.minimalGroupKey).inserted,
+                  let groupedWindows = grouped[window.minimalGroupKey] else { return nil }
+            return (window.minimalGroupKey, groupedWindows)
         }
         let groupsByID = Dictionary(uniqueKeysWithValues: groups)
-        let favoritesByID = Dictionary(uniqueKeysWithValues: displayedFavoriteApps.map { ($0.id, $0) })
+        let favoritesByID = Dictionary(uniqueKeysWithValues: minimalFavorites(for: windows).map { ($0.id, $0) })
         let keys = orderedMinimalAppKeys(with: groups.map(\.id))
         var targets: [MinimalShortcutTarget] = []
         for key in keys {
-            if let groupWindows = groupsByID[key], groupWindows.contains(where: \.isUURemoteSession) {
+            if let group = groupsByID[key], let first = group.first, needsGroupLauncher(key, windows: group) {
+                targets.append(.favorite(favoritesByID[key] ?? FavoriteApp(id: key, bundleIdentifier: first.bundleIdentifier,
+                    applicationName: first.applicationName, bundlePath: nil)))
+            }
+            if let groupWindows = groupsByID[key], key == WindowModel.weChatAuxiliaryKey || groupWindows.contains(where: \.isUURemoteSession) {
                 targets.append(contentsOf: groupWindows.map(MinimalShortcutTarget.window))
             } else if let groupWindows = groupsByID[key], groupWindows.count > 1 {
                 let collapsed = singleIconAppIDs.contains(key)

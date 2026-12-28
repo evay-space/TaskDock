@@ -49,6 +49,47 @@ struct TaskbarItemSizingSelfTest {
         precondition(collapsed(760, preceding: [120]) == ["other"])
         precondition(TaskbarOverflowLayout.additionalCollapsedIDs(groups: [groups[2]],
             precedingItemWidths: [], availableWidth: 50, spacing: 4).isEmpty)
+        let items: [TaskbarOverflowLayout.Item] = [
+            .init(id: "icon", width: 30, minimum: 30, singleWindow: true),
+            .init(id: "single", width: 148, minimum: 40, singleWindow: true),
+            .init(id: "a", width: 148, minimum: 40, singleWindow: false),
+            .init(id: "b", width: 148, minimum: 40, singleWindow: false)
+        ]
+        let savings = TaskbarOverflowLayout.singleWindowSavings(items)
+        precondition(savings == 108)
+        precondition(TaskbarOverflowLayout.additionalCollapsedIDs(groups: groups, deficit: 108 - savings).isEmpty)
+        precondition(TaskbarOverflowLayout.additionalCollapsedIDs(groups: groups, deficit: 109 - savings) == ["other"])
+        for budget in stride(from: 520, through: 120, by: -1) {
+            let fitted = TaskbarOverflowLayout.fittedWidths(items, availableWidth: CGFloat(budget), spacing: 4)
+            precondition(fitted["icon"] == 30)
+            precondition(abs(fitted["single"]! - CGFloat(max(40, min(148, budget - 338)))) < 0.001)
+            if budget >= 378 { precondition(fitted["a"] == 148 && fitted["b"] == 148) }
+            let expected = CGFloat(max(162, min(486, budget)))
+            precondition(abs(fitted.values.reduce(12, +) - expected) < 0.001)
+        }
+        let restored = TaskbarOverflowLayout.fittedWidths(items, availableWidth: 486, spacing: 4)
+        precondition(restored["single"] == 148)
+        for fixed in [true, false] {
+            let marked = TaskbarItemSizing.windowWidths(title: "顺丰速运+", fontSize: 8, scale: 64.0/38,
+                marked: true, bare: false, progress: false, maximum: 112, fixed: fixed)
+            let scale: CGFloat = 64.0 / 38
+            let titleWidth = TaskbarItemSizing.titleWidth("顺丰速运+", size: 8 * scale)
+            let reserved = (8 + 19 + 7 + 8 + 10) * scale
+            precondition(marked.preferred >= titleWidth + reserved)
+            precondition(TaskbarItemSizing.capsuleIconSize == 19)
+            let shortOverrun = TaskbarItemSizing.windowWidths(title: "一二三四五六七", fontSize: 12,
+                scale: 1, marked: false, bare: false, progress: false, maximum: 120, fixed: fixed)
+            precondition(shortOverrun.base == 120 && shortOverrun.preferred > 120 && shortOverrun.preferred <= 144)
+        }
+        let balanced = TaskbarItemSizing.balancedTitle("金龙鱼母婴旗舰店报表", width: 96, size: 12, marked: false)
+        precondition(balanced == "金龙鱼母婴\n旗舰店报表")
+        let longTitle = String(repeating: "很长的标题", count: 10)
+        precondition(TaskbarItemSizing.balancedTitle(longTitle, width: 96, size: 12, marked: false) == longTitle)
+        let extra = [TaskbarOverflowLayout.Item(id: "one", width: 120, minimum: 40, singleWindow: true, preferredWidth: 135)]
+        for (budget, expected) in [(135, 135), (132, 120), (100, 100), (150, 135)] {
+            precondition(TaskbarOverflowLayout.fittedWidths(extra, availableWidth: CGFloat(budget),
+                spacing: 4)["one"] == CGFloat(expected))
+        }
         print("TASKBAR_ITEM_SIZING_OK titles scale bounds group-geometry overflow-collapse")
     }
 }

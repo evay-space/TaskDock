@@ -12,6 +12,15 @@ enum DeveloperDebugSettings {
     static let virtualIconEnterWidthKey = "virtualIconEnterWidthV1"
     static let virtualIconEnterFalloffKey = "virtualIconEnterFalloffV1"
     static let focusIndicatorEffectKey = "focusIndicatorEffectV1"
+    static let collapseMillisecondsKey = "taskdock.capsuleToIconMilliseconds"
+    static let defaultCollapseMilliseconds = 280.0
+    static let iconScaleMillisecondsKey = "taskdock.iconScaleMilliseconds"
+    static let defaultIconScaleMilliseconds = 140.0
+    static let collapseRange = 80.0...1000.0
+    static let capsuleToIconAnimationKey = "taskdock.capsuleToIconAnimation"
+    static let taskCapsuleHeightKey = "taskdock.taskCapsuleHeightPercent"
+    static let defaultTaskCapsuleHeightPercent = 82.0
+    static let taskCapsuleHeightRange = 80.0...110.0
     static let minimalTaskCapsuleEnabledKey = "minimalTaskCapsuleEnabledV1"
 }
 

@@ -18,16 +18,24 @@ let favoriteShelfSeparatorColor = NSColor(calibratedWhite: 0.82, alpha: 0.55)
 
 let favoriteShelfBadgeColor = NSColor.systemRed
 
-func favoriteRunningIndicatorColor(isDark: Bool) -> NSColor {
-    NSColor(calibratedWhite: isDark ? 0.98 : 0.08, alpha: isDark ? 0.96 : 0.92)
-}
-
 private func favoritePressTint(_ pressed: Bool) -> Color {
     Color(white: pressed ? 1 - Double(FavoriteShelfInteractionMetrics.pressedOpacity) : 1)
 }
 
 enum MinimalTaskbarSizing {
-    static let widthAnimationDuration: TimeInterval = 0.11
+    static var capsuleToIconDuration: TimeInterval {
+        let value = UserDefaults.standard.object(forKey: DeveloperDebugSettings.collapseMillisecondsKey) as? Double
+            ?? DeveloperDebugSettings.defaultCollapseMilliseconds
+        let range = DeveloperDebugSettings.collapseRange
+        return min(range.upperBound, max(range.lowerBound, value)) / 1000
+    }
+    static let widthPhase = 0.8
+    static let iconPhase = 0.2
+    static func iconScaleDuration(total: TimeInterval) -> TimeInterval {
+        let milliseconds = UserDefaults.standard.object(forKey: DeveloperDebugSettings.iconScaleMillisecondsKey) as? Double
+            ?? DeveloperDebugSettings.defaultIconScaleMilliseconds
+        return min(total, max(10, milliseconds) / 1000)
+    }
     static let contentInset: CGFloat = 6
     static let edgeInset: CGFloat = 8
     static let itemSpacing: CGFloat = 2
@@ -145,6 +153,67 @@ private struct MinimalIconButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
+private struct TaskFillDeferredKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var taskFillDeferred: Bool {
+        get { self[TaskFillDeferredKey.self] }
+        set { self[TaskFillDeferredKey.self] = newValue }
+    }
+}
+
+private struct TaskRepresentationTransition: ViewModifier {
+    let capsule: Bool
+    let enabled: Bool
+    let profileIcon: Bool
+    @State private var previousCapsule: Bool?
+    @State private var compact = false
+    @State private var smallIcon = false
+    @State private var transitioning = false
+    @State private var generation = 0
+
+    func body(content: Content) -> some View {
+        let entering = enabled && capsule && previousCapsule == false
+        let leaving = enabled && !capsule && previousCapsule == true && profileIcon
+        let ratio = TaskbarItemSizing.capsuleIconSize / FavoriteMagnificationLayout.iconSize
+        let initialIcon = entering || leaving || (previousCapsule == capsule && smallIcon)
+        return content
+            .environment(\.taskFillDeferred, enabled && capsule && (entering || transitioning))
+            // The shared native parent already animates width. Keep glyphs and icons intact.
+            .opacity(capsule && (entering || compact) ? 0 : 1)
+            .scaleEffect(!capsule && initialIcon ? ratio : 1, anchor: .center)
+            .onAppear { previousCapsule = capsule }
+            .onChange(of: capsule) { expanding in
+                previousCapsule = expanding
+                generation += 1
+                let token = generation
+                transitioning = false
+                compact = false
+                smallIcon = false
+                guard enabled, expanding || profileIcon else { return }
+                let duration = MinimalTaskbarSizing.capsuleToIconDuration
+                transitioning = true
+                compact = expanding
+                smallIcon = true
+                DispatchQueue.main.async {
+                    guard token == generation else { return }
+                    withAnimation(.linear(duration: duration * MinimalTaskbarSizing.widthPhase).delay(expanding ? duration * MinimalTaskbarSizing.iconPhase : 0)) {
+                        compact = !expanding
+                    }
+                    let iconDuration = MinimalTaskbarSizing.iconScaleDuration(total: duration)
+                    withAnimation(.linear(duration: iconDuration).delay(expanding ? 0 : duration - iconDuration)) {
+                        smallIcon = false
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+                        if token == generation { transitioning = false }
+                    }
+                }
+            }
+    }
+}
+
 struct TaskbarView: View {
     @StateObject private var browserProfileAvatars = BrowserProfileAvatarStore()
     @State private var minimalContextMenuID: String?
@@ -160,6 +229,8 @@ struct TaskbarView: View {
     @AppStorage(DeveloperDebugSettings.virtualIconEnterWidthKey) private var virtualIconEnterWidth = 0.0
     @AppStorage(DeveloperDebugSettings.virtualIconEnterFalloffKey) private var virtualIconEnterFalloff = 2.0
     @AppStorage(DeveloperDebugSettings.focusIndicatorEffectKey) private var focusIndicatorEffectRaw = FocusIndicatorEffect.mutedBlue.rawValue
+    @AppStorage(DeveloperDebugSettings.capsuleToIconAnimationKey) private var capsuleToIconAnimation = true
+    @AppStorage(DeveloperDebugSettings.taskCapsuleHeightKey) private var taskCapsuleHeightPercent = DeveloperDebugSettings.defaultTaskCapsuleHeightPercent
     @AppStorage(DeveloperDebugSettings.minimalTaskCapsuleEnabledKey) private var minimalTaskCapsuleEnabled = true
     @AppStorage(FavoriteMagnificationLayout.iconGapKey) private var developerIconGap = Double(FavoriteMagnificationLayout.defaultIconGap)
     let windows: [WindowModel]
@@ -169,6 +240,8 @@ struct TaskbarView: View {
     let runningApplicationIDs: Set<String>
     @ObservedObject var favoriteBadges: FavoriteBadgeStore
     @ObservedObject var windowProgress: WindowProgressStore
+    @ObservedObject private var punk = PunkProgress.shared
+    @ObservedObject var sms: SMSCodeStore
     @ObservedObject var musicPlayback: MusicPlaybackStore
     let isAccessibilityTrusted: Bool
     let minimalIdleWidth: CGFloat
@@ -181,11 +254,12 @@ struct TaskbarView: View {
     let onEmptyTrash: () -> Void
     let onRestoreLatestTrashItem: () -> Void
     let onOpenFolder: (FavoriteFolder) -> Void
-    let onShowAppWindows: (WindowModel) -> Void
-    let onBlockWindowType: (WindowModel) -> Void
+    let restorableWindowIDs: Set<String>
+    let onWindowMenu: (WindowMenuCommand) -> Void
     let onClose: (WindowModel) -> Void
     let onCloseGroup: ([WindowModel]) -> Void
     let onOpenFavorite: (FavoriteApp) -> Void
+    let onOpenFromApplications: (FavoriteApp) -> Void
     let onPerformWindowAction: (@escaping () -> Void) -> Void
     let onQuitRecentApp: (FavoriteApp) -> Void
     let showsFavorites: Bool
@@ -280,18 +354,18 @@ struct TaskbarView: View {
     }
 
     private func baseTaskbarCollapse(_ group: AppWindowGroup) -> Bool {
-        !group.windows.contains(where: \.isUURemoteSession) && (usesSingleIcon(group)
+        group.id != WindowModel.weChatAuxiliaryKey && !group.windows.contains(where: \.isUURemoteSession) && (usesSingleIcon(group)
             || (settings.taskbarCollapseSameAppWindows && group.windows.count >= 3))
     }
 
     private func usesSingleIcon(_ group: AppWindowGroup) -> Bool {
-        settings.singleIconAppIDs.contains(group.id) && !group.windows.contains(where: \.isUURemoteSession)
+        settings.singleIconAppIDs.contains(group.id) && group.id != WindowModel.weChatAuxiliaryKey && !group.windows.contains(where: \.isUURemoteSession)
     }
 
     private func showsAsTaskCapsulesInMinimalMode(_ group: AppWindowGroup) -> Bool {
-        if group.windows.count > 1 { return true }
+        if group.id == WindowModel.weChatAuxiliaryKey || group.windows.count > 1 { return true }
         return group.windows.contains {
-            ($0.bundleIdentifier == "com.apple.finder" && !$0.isTrashWindow)
+            $0.isSettingsWindow || ($0.bundleIdentifier == "com.apple.finder" && !$0.isTrashWindow)
                 || $0.isUURemoteSession
         }
     }
@@ -300,12 +374,33 @@ struct TaskbarView: View {
         Set(windows.compactMap { $0.bundleIdentifier.flatMap(BrowserProfileKind.init(rawValue:)) })
     }
 
+    private var activeWeChatVoiceChatAppIDs: Set<String> {
+        Set(windows.filter(WeChatVoiceChatPolicy.matches).map(\.appKey))
+    }
+
     var body: some View {
         let browsers = visibleProfileBrowsers
         taskbarView
             .dockMenuFocusAppearance()
             .task(id: browsers) {
                 await browserProfileAvatars.refreshWhileVisible(browsers)
+            }
+            .task(id: draggedAppKey) {
+                // A cancelled SwiftUI drag can miss onEnded (e.g. the source view disappears).
+                // Only check during reordering. Never commit a drop or removal on cancellation.
+                guard let key = draggedAppKey else { return }
+                while !Task.isCancelled, draggedAppKey == key, !isSettlingAppDrag {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard !Task.isCancelled, draggedAppKey == key, !isSettlingAppDrag else { return }
+                    if NSEvent.pressedMouseButtons & 1 == 0 {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        guard !Task.isCancelled, draggedAppKey == key, !isSettlingAppDrag,
+                              NSEvent.pressedMouseButtons & 1 == 0 else { return }
+                        clearMinimalRemoval()
+                        resetAppDrag()
+                        return
+                    }
+                }
             }
             .task(id: confirmedPendingFocusToken) {
                 guard let token = confirmedPendingFocusToken else { return }
@@ -329,21 +424,33 @@ struct TaskbarView: View {
                              shortcutLabels: [String: String]? = nil) -> some View {
                                 let itemWidth = itemWidths[group.windows[0].id] ?? 0
                                 let hidesTaskCapsule = minimalMode && !minimalTaskCapsuleEnabled
-                                    && !group.windows.contains(where: \.isUURemoteSession)
+                                    && group.id != WindowModel.weChatAuxiliaryKey && !group.windows.contains(where: \.isUURemoteSession)
                                 let expandedRowHeight = (settings.layoutMode.isTaskbar || hidesTaskCapsule)
                                     ? taskbarBaseHeight : taskbarItemHeight
                                 HStack(spacing: taskbarItemSpacing) {
+                                    if !minimalMode, settings.needsGroupLauncher(group.id, windows: group.windows),
+                                       let first = group.windows.first {
+                                        let app = FavoriteApp(id: group.id, bundleIdentifier: first.bundleIdentifier,
+                                            applicationName: first.applicationName, bundlePath: nil)
+                                        Button { onOpenFromApplications(app) } label: {
+                                            FavoriteApplicationIcon(favorite: app, size: MinimalTaskbarSizing.applicationIconSize * taskbarContentScale)
+                                                .frame(width: MinimalTaskbarSizing.iconSlotWidth * taskbarContentScale, height: taskbarBaseHeight)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain).help(first.applicationName)
+                                    }
                                     if isCollapsed(group, autoCollapsed: autoCollapsed) {
                                         let motion = hoverMotion(group.windows[0].id)
                                         let collapsedTargetID = (group.windows.first(where: \.isFocused) ?? group.windows[0]).id
                                         let collapsedShortcut = shortcutLabels?["win:\(collapsedTargetID)"]
                                         TaskbarCollapsedAppView(
                                             windows: group.windows,
+                                            badgeBeforeTitle: settings.weChatBadgeBeforeTitle,
                                             profileAvatars: Dictionary(uniqueKeysWithValues: group.windows.compactMap { window in
                                                 browserProfileAvatars.avatar(for: window).map { (window.id, $0) }
                                             }),
                                             availableWidth: itemWidth,
-                                            itemHeight: taskbarItemHeight,
+                                            itemHeight: windowCapsuleHeight,
                                             hitHeight: taskbarBaseHeight,
                                             motion: motion,
                                             visualLift: taskbarVisualLift,
@@ -382,11 +489,12 @@ struct TaskbarView: View {
                                         } label: {
                                             WindowTaskItemView(
                                                 window: window,
+                                                badgeBeforeTitle: settings.weChatBadgeBeforeTitle,
                                                 profileAvatar: browserProfileAvatars.avatar(for: window),
                                                 availableWidth: itemWidth,
                                                 nonSelectedItemTransparency: settings.transparency(in: .taskbar),
                                                 shortcutLabel: resolvedShortcut,
-                                                itemHeight: taskbarItemHeight,
+                                                itemHeight: windowCapsuleHeight,
                                                 contentScale: taskbarContentScale,
                                                 taskbarFontSize: settings.taskbarItemFontSize,
                                                 distinctStates: minimalDistinctItems,
@@ -474,6 +582,8 @@ struct TaskbarView: View {
         let iconVisual = FavoriteApplicationIcon(favorite: favorite, size: MinimalTaskbarSizing.applicationIconSize * taskbarContentScale)
             .equatable()
             .browserProfileAvatar(window.flatMap { browserProfileAvatars.avatar(for: $0) },
+                iconSize: MinimalTaskbarSizing.applicationIconSize * taskbarContentScale)
+            .weChatCornerBadge(!minimalMode && activeWeChatVoiceChatAppIDs.contains(favorite.id) ? .voice : nil,
                 iconSize: MinimalTaskbarSizing.applicationIconSize * taskbarContentScale)
             .colorMultiply(favoritePressTint(minimalContextMenuID == favorite.id))
             .overlay {
@@ -570,19 +680,13 @@ struct TaskbarView: View {
     private func iconIndicatorState(for appID: String) -> DockIconIndicatorState {
         if appID == WindowModel.trashAppKey {
             guard let trashWindow else { return .none }
-            return isWindowEffectivelyFocused(trashWindow) ? .focused : .hasWindow
+            return .resolve([trashWindow], focused: isWindowEffectivelyFocused)
         }
-        let appWindows = orderedWindows.filter { $0.appKey == appID }
-        if appWindows.contains(where: isWindowEffectivelyFocused) {
-            return .focused
-        }
-        if !appWindows.isEmpty {
-            return .hasWindow
-        }
-        if runningApplicationIDs.contains(appID) {
-            return .runningNoWindow
-        }
-        return .none
+        // WeChat calls and mini programs have their own task items.
+        let useGroupKey = minimalMode || appID == WindowModel.weChatKey
+        let appWindows = orderedWindows.filter { (useGroupKey ? $0.minimalGroupKey : $0.appKey) == appID }
+        return .resolve(appWindows, running: runningApplicationIDs.contains(appID),
+                        focused: isWindowEffectivelyFocused)
     }
 
     private func favoriteRunningIndicator(state: DockIconIndicatorState, slot: Int?,
@@ -593,7 +697,7 @@ struct TaskbarView: View {
         let center = FavoriteMagnificationLayout.runningIndicatorCenter * scale
         let effect = FocusIndicatorEffect(rawValue: focusIndicatorEffectRaw) ?? .dropShadow
         let bottomInset = max(0, center + taskbarVisualLift - indicatorSize.height / 2)
-        let baseAccent = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .controlAccentColor
+        let baseAccent = NSColor.systemBlue
         let focusTop = Color(nsColor: baseAccent.blended(withFraction: isDark ? 0.34 : 0.24, of: .white) ?? baseAccent)
         let focusBottom = Color(nsColor: baseAccent.blended(withFraction: isDark ? 0.14 : 0.18, of: .black) ?? baseAccent)
         let shadowColor: Color = {
@@ -654,32 +758,26 @@ struct TaskbarView: View {
     private func appContextMenuActions(for favorite: FavoriteApp) -> [FavoriteShelfMenuAction] {
         let appWindows = orderedWindows.filter { $0.appKey == favorite.id }
         let pinned = settings.isFavorite(favorite.id)
-        let isFixedFinder = favorite.bundleIdentifier == "com.apple.finder"
-        return DockNativeMenuBuilder.appMenu(
-            app: favorite,
-            appWindows: appWindows,
-            isPinned: pinned,
-            isFixedFinder: isFixedFinder,
-            isSingleIcon: settings.singleIconAppIDs.contains(favorite.id),
-            onSelectWindow: selectImmediately,
-            onOpenApp: { onOpenFavorite(favorite) },
-            onShowAllWindows: appWindows.first.map { win in { onShowAppWindows(win) } },
-            onTogglePinned: isFixedFinder ? nil : {
+        return TaskDockMenuBuilder.windowMenu(
+            app: favorite, windows: appWindows, target: nil, appIcon: true,
+            isRunning: runningApplicationIDs.contains(favorite.id) || !appWindows.isEmpty,
+            isPinned: pinned, isSingleIcon: settings.singleIconAppIDs.contains(favorite.id),
+            restorable: restorableWindowIDs, onCommand: onWindowMenu,
+            onOpen: { onOpenFromApplications(favorite) },
+            onTogglePinned: {
                 if pinned { settings.removeFavorite(favorite) }
                 else { _ = settings.addFavorite(favorite) }
                 onSettingsChanged()
             },
-            onToggleSingleIcon: {
-                settings.toggleSingleIcon(for: favorite.id)
-                onSettingsChanged()
+            onToggleSingleIcon: { settings.toggleSingleIcon(for: favorite.id); onSettingsChanged() },
+            onClose: {
+                if let window = appWindows.first(where: { !$0.id.hasSuffix("-hidden-app") }) { onClose(window) }
             },
-            onQuitApp: { onQuitRecentApp(favorite) },
-            onPerformWindowAction: onPerformWindowAction
-        )
+            onQuit: { onQuitRecentApp(favorite) }, onPerform: onPerformWindowAction)
     }
 
     private func applicationsContextMenuActions() -> [FavoriteShelfMenuAction] {
-        DockNativeMenuBuilder.applicationsMenu(
+        TaskDockMenuBuilder.applicationsMenu(
             onOpenApplicationsFolder: {
                 onPerformWindowAction {
                     NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
@@ -689,7 +787,7 @@ struct TaskbarView: View {
     }
 
     private func trashContextMenuActions() -> [FavoriteShelfMenuAction] {
-        DockNativeMenuBuilder.trashMenu(
+        TaskDockMenuBuilder.trashMenu(
             isFull: trashStatus.isFull,
             trashWindow: trashWindow,
             onSelectWindow: selectImmediately,
@@ -710,30 +808,19 @@ struct TaskbarView: View {
             applicationName: window.applicationName,
             bundlePath: nil
         )
-        return DockNativeMenuBuilder.taskWindowMenu(
-            window: window,
-            groupWindows: groupWindows,
-            isCollapsedGroup: isCollapsedGroup,
-            isPinned: settings.isFavorite(window.appKey),
+        return TaskDockMenuBuilder.windowMenu(
+            app: favorite, windows: groupWindows, target: isCollapsedGroup ? nil : window, appIcon: false,
+            isRunning: true, isPinned: settings.isFavorite(window.appKey),
             isSingleIcon: settings.singleIconAppIDs.contains(window.appKey),
-            onSelectWindow: selectImmediately,
+            restorable: restorableWindowIDs, onCommand: onWindowMenu,
+            onOpen: { onOpenFromApplications(favorite) },
             onTogglePinned: { toggleFavorite(window) },
-            onToggleSingleIcon: {
-                settings.toggleSingleIcon(for: window.appKey)
-                onSettingsChanged()
+            onToggleSingleIcon: { settings.toggleSingleIcon(for: window.appKey); onSettingsChanged() },
+            onClose: {
+                if isCollapsedGroup { onCloseGroup(groupWindows) }
+                else { onClose(window) }
             },
-            onBlockWindowType: { onBlockWindowType(window) },
-            onShowAllWindows: { onShowAppWindows(window) },
-            onCloseWindowOrGroup: {
-                if isCollapsedGroup {
-                    onCloseGroup(groupWindows)
-                } else {
-                    onClose(window)
-                }
-            },
-            onQuitApp: { onQuitRecentApp(favorite) },
-            onPerformWindowAction: onPerformWindowAction
-        )
+            onQuit: { onQuitRecentApp(favorite) }, onPerform: onPerformWindowAction)
     }
 
     private var minimalSlotWidth: CGFloat { MinimalTaskbarSizing.iconSlotWidth * taskbarContentScale + taskbarItemSpacing }
@@ -775,18 +862,20 @@ struct TaskbarView: View {
             (layoutWidth - minimalIdleWidth) / 2))
         let downloadsWidth = MinimalTaskbarSizing.downloadLaneWidth(
             taskWidths: downloadTasks.map(downloadItemWidth), fontSize: settings.taskbarItemFontSize, scale: taskbarPanelScale)
+            + (syncBadge == nil ? 0 : syncWidth + taskbarItemSpacing)
             + (currentMusic == nil ? 0 : musicCapsuleWidth + taskbarItemSpacing)
         let fixedWidth = (MinimalTaskbarSizing.utilitiesWidth + MinimalTaskbarSizing.contentInset)
             * taskbarPanelScale + downloadsWidth + controlsSeparatorSpacing
         let laneWidth = max(0, layoutWidth - 2 * clearance - fixedWidth - 2 * effectiveSideInset
             - 2 * MinimalTaskbarSizing.contentInset * taskbarPanelScale)
-        let autoCollapsed = autoCollapsedAppKeys(for: max(0, laneWidth - folderSeparatorSpacing))
-        let widths = taskItemWidths(for: laneWidth, autoCollapsed: autoCollapsed)
+        let (autoCollapsed, widths) = fittedTaskLayout(for: max(0, laneWidth - folderSeparatorSpacing))
         let layout = taskbarAppGroupLayout(itemWidths: widths, autoCollapsed: autoCollapsed)
         let groupsByID = Dictionary(uniqueKeysWithValues: appGroups.map { ($0.id, $0) })
+        let launcherKeys = Set(groupsByID.values.filter { settings.needsGroupLauncher($0.id, windows: $0.windows) }.map(\.id))
         let appsButtonWidth = MinimalTaskbarSizing.iconSlotWidth * taskbarPanelScale
         let appsButtonStep: CGFloat = showsControls ? appsButtonWidth + taskbarItemSpacing : 0
         let locksFinderAtZero = layout.keys.first == "com.apple.finder" ? 1 : 0
+        var smsSlot: Int?
         var appSlots: [String: Int] = [:]
         var taskSlots: [String: Int] = [:]
         var yieldingTaskSlots = Set<Int>()
@@ -796,6 +885,7 @@ struct TaskbarView: View {
         var appWidths: [CGFloat] = []
         var appSlotWidths: [CGFloat] = []
         var stationaryTaskBounds: [Int: ClosedRange<CGFloat>] = [:]
+        var taskHoverRanges: [String: Range<CGFloat>] = [:]
         let exitWidthScaled = CGFloat(min(max(virtualIconExitWidth, 0), 120)) * taskbarContentScale
         let enterWidthScaled = CGFloat(min(max(virtualIconEnterWidth, 0), 120)) * taskbarContentScale
         let maxEdgeWidth = max(exitWidthScaled, enterWidthScaled)
@@ -816,7 +906,24 @@ struct TaskbarView: View {
         }
         for index in layout.keys.indices {
             let key = layout.keys[index]
+            let showsCode = currentCode != nil && key == SMSCodeStore.appID
+            if showsCode {
+                let slot = appCenters.count
+                smsSlot = slot
+                if magnificationPushesTasks { yieldingTaskSlots.insert(slot) }
+                stationaryTaskBounds[slot] = layout.minXs[index]...(layout.minXs[index] + smsWidth)
+                appCenters.append(nil)
+                appWidths.append(0)
+                appSlotWidths.append(0)
+                if !launcherKeys.contains(key) { continue }
+            }
             if let group = groupsByID[key], showsAsTaskCapsulesInMinimalMode(group) {
+                if launcherKeys.contains(key) && !showsCode {
+                    appSlots[key] = appCenters.count
+                    appCenters.append(layout.minXs[index] + (minimalSlotWidth - taskbarItemSpacing) / 2)
+                    appWidths.append(MinimalTaskbarSizing.applicationIconSize * taskbarContentScale)
+                    appSlotWidths.append(minimalSlotWidth)
+                }
                 if usesSingleIcon(group) {
                     let displayed = isCollapsed(group, autoCollapsed: autoCollapsed)
                         ? Array(group.windows.prefix(1)) : group.windows
@@ -832,8 +939,18 @@ struct TaskbarView: View {
                 } else {
                     // Place 1 one-way invisible virtual slot (40pt) at each edge of the task
                     // group, with a yielding middle barrier so leaving the edge lets the wave settle.
-                    let groupMinX = layout.minXs[index]
+                    let groupMinX = layout.minXs[index] + (showsCode ? smsWidth + taskbarItemSpacing : (launcherKeys.contains(key) ? minimalSlotWidth : 0))
                     let groupMaxX = layout.maxXs[index]
+                    if isCollapsed(group, autoCollapsed: autoCollapsed) {
+                        taskHoverRanges[key] = groupMinX..<max(groupMinX, groupMaxX)
+                    } else {
+                        var x = groupMinX
+                        for window in group.windows {
+                            let end = x + max(0, widths[window.id] ?? 0)
+                            taskHoverRanges[window.id] = x..<end
+                            x = end + taskbarItemSpacing
+                        }
+                    }
                     let groupWidth = max(0, groupMaxX - groupMinX)
                     let clampedEdgeWidth = min(maxEdgeWidth, groupWidth * 0.48)
                     if !virtualIconEnabled || clampedEdgeWidth < 0.5 {
@@ -974,7 +1091,7 @@ struct TaskbarView: View {
         // Follow the live wave overflow frame-by-frame rather than reserving a
         // worst-case trailing gap, so task items stay snug beside the rightmost icon.
         let trailingReservations: [Int: CGFloat] = [:]
-        let displayedFavorites = settings.displayedFavoriteApps
+        let displayedFavorites = settings.minimalFavorites(for: windows)
         let favoritesByID = Dictionary(uniqueKeysWithValues: displayedFavorites.map { ($0.id, $0) })
         let groupStarts = Dictionary(uniqueKeysWithValues: zip(layout.keys, layout.minXs))
         let groupEnds = Dictionary(uniqueKeysWithValues: zip(layout.keys, layout.maxXs))
@@ -1066,7 +1183,7 @@ struct TaskbarView: View {
                     applicationName: $0.applicationName, bundlePath: nil)
             }) else { continue }
             let start = groupStarts[key] ?? 0
-            let hasAvatar = window.flatMap { browserProfileAvatars.avatar(for: $0) } != nil
+            let hasAvatar = !launcherKeys.contains(key) && window.flatMap { browserProfileAvatars.avatar(for: $0) } != nil
             let isDraggedOutside = draggedAppKey == key && minimalRemoval.outsideSince != nil
             let slotShortcut = minimalShortcutMap["app:\(favorite.id)"]
                 ?? window.flatMap { minimalShortcutMap["win:\($0.id)"] }
@@ -1080,6 +1197,7 @@ struct TaskbarView: View {
                 isDimmed: minimalContextMenuID == favorite.id,
                 isHidden: isDraggedOutside || hasAvatar,
                 showsIndicatorWhenHidden: hasAvatar && !isDraggedOutside,
+                showsVoiceBadge: group?.windows.contains(where: WeChatVoiceChatPolicy.matches) == true,
                 extraOffsetX: taskbarItemOffset(for: favorite.id) + gapOffset(for: start)
             ))
         }
@@ -1190,6 +1308,8 @@ struct TaskbarView: View {
             taskbarVisualLift: taskbarVisualLift,
             favoriteIconRestOffset: favoriteIconRestOffset,
             calendarIconDate: Date(),
+            capsuleIDs: Set(layout.keys.filter { appSlots[$0] == nil }),
+            animateCollapse: capsuleToIconAnimation && !systemReduceMotion && draggedAppKey == nil,
             canvasSlots: canvasSlots,
             canvasSeparators: canvasSeparators
         )
@@ -1202,6 +1322,7 @@ struct TaskbarView: View {
                     if hasActivityItems {
                         MinimalWaveLayerBox(controller: waveController, role: .downloads, passesThroughHitTest: false) {
                             HStack(spacing: taskbarItemSpacing) {
+                                syncCapsule
                                 musicCapsule
                                 if downloadTasks.count > 3 {
                                     downloadGroupButton
@@ -1226,9 +1347,25 @@ struct TaskbarView: View {
                             applicationName: $0.applicationName, bundlePath: nil)
                     }
                     let start = groupStarts[key] ?? 0
-                    let groupWidth = max(0, (groupEnds[key] ?? start) - start)
-                    Group {
-                        if let group, showsAsTaskCapsulesInMinimalMode(group) {
+                    let hasLauncher = launcherKeys.contains(key)
+                    let showsCode = key == SMSCodeStore.appID && smsSlot != nil
+                    let launcherWidth = showsCode ? smsWidth + taskbarItemSpacing : minimalSlotWidth
+                    let groupWidth = max(0, (groupEnds[key] ?? start) - start - (hasLauncher ? launcherWidth : 0))
+                    HStack(spacing: 0) {
+                        if showsCode, let smsSlot {
+                            MinimalWaveLayerBox(controller: waveController, role: .task(slot: smsSlot), passesThroughHitTest: false) {
+                                smsCapsule
+                            }
+                            .frame(width: smsWidth, height: taskbarBaseHeight)
+                            .padding(.trailing, hasLauncher ? taskbarItemSpacing : 0)
+                        }
+                        if let group, showsAsTaskCapsulesInMinimalMode(group), !showsCode || hasLauncher {
+                            if hasLauncher, !showsCode, let favorite {
+                                minimalAppButton(favorite, window: nil, itemWidths: widths,
+                                    autoCollapsed: autoCollapsed, slot: appSlots[key], shortcut: minimalShortcutMap["app:\(key)"],
+                                    waveController: waveController)
+                                    .padding(.trailing, taskbarItemSpacing)
+                            }
                             let groupTaskSlot = group.windows.first.flatMap { taskSlots[$0.id] }
                             if let groupTaskSlot {
                                 MinimalWaveLayerBox(controller: waveController, role: .task(slot: groupTaskSlot), passesThroughHitTest: false) {
@@ -1240,7 +1377,7 @@ struct TaskbarView: View {
                                 windowGroup(group, itemWidths: widths, autoCollapsed: autoCollapsed,
                                     shortcutLabels: minimalShortcutMap)
                             }
-                        } else if let favorite {
+                        } else if !showsCode, let favorite {
                             let slot = appSlots[key]
                             let slotShortcut = minimalShortcutMap["app:\(favorite.id)"]
                                 ?? window.flatMap { minimalShortcutMap["win:\($0.id)"] }
@@ -1248,6 +1385,9 @@ struct TaskbarView: View {
                                 autoCollapsed: autoCollapsed, slot: slot, shortcut: slotShortcut, waveController: waveController)
                         }
                     }
+                    .modifier(TaskRepresentationTransition(capsule: appSlots[key] == nil,
+                        enabled: waveSpec.animateCollapse,
+                        profileIcon: window.flatMap { browserProfileAvatars.avatar(for: $0) } != nil))
                     .offset(x: gapOffset(for: start))
                 }
                 ForEach(Array(folders.enumerated()), id: \.element.id) { index, folder in
@@ -1331,6 +1471,7 @@ struct TaskbarView: View {
             }
             .background(alignment: .bottom) {
                 MinimalIconRowTracker(slotCenters: slotCenters, hitRanges: hitRanges,
+                    taskRanges: taskHoverRanges, taskOrigin: origin,
                     virtualSlots: fixedScaleSlots,
                     virtualExitWidth: CGFloat(min(max(virtualIconExitWidth, 0), 120)) * taskbarContentScale,
                     virtualExitFalloff: CGFloat(min(max(virtualIconExitFalloff, 0.5), 4.0)),
@@ -1464,12 +1605,27 @@ struct TaskbarView: View {
         }
     }
 
+    private var hidesActivityCapsule: Bool { minimalMode && !minimalTaskCapsuleEnabled }
+    private var activityIconSize: CGFloat {
+        (hidesActivityCapsule ? FavoriteMagnificationLayout.iconSize : TaskbarItemSizing.capsuleIconSize) * taskbarContentScale
+    }
+    private func activityStyle(progress: Double? = nil, expanded: Bool = false) -> TaskActivityStyle {
+        TaskActivityStyle(scale: taskbarContentScale, height: windowCapsuleHeight,
+            hiddenBackground: hidesActivityCapsule, distinct: minimalDistinctItems,
+            transparency: settings.transparency(in: .taskbar), progress: progress, expanded: expanded)
+    }
+
     private func downloadTaskTile(_ task: BrowserDownloadTask) -> some View {
         DownloadTaskItemView(task: task, width: downloadItemWidth(task),
-            height: taskbarItemHeight, scale: taskbarContentScale,
+            height: windowCapsuleHeight, scale: taskbarContentScale,
             fontSize: settings.taskbarItemFontSize,
-            transparency: settings.nonSelectedItemTransparency,
-            onOpenDownloads: { onPerformWindowAction { BrowserDownloadNavigation.open(task.browser) } },
+            iconSize: activityIconSize,
+            onOpenDownloads: {
+                #if DEBUG
+                if task.profile == "taskdock-preview" { return }
+                #endif
+                onPerformWindowAction { BrowserDownloadNavigation.open(task.browser) }
+            },
             onOpenFile: { finished in onPerformWindowAction {
                 BrowserDownloadNavigation.openFile(task, reveal: false) { success in
                     if success { windowProgress.dismissDownload(task) }
@@ -1483,6 +1639,7 @@ struct TaskbarView: View {
                 }
             } },
             onClose: { windowProgress.dismissDownload(task) })
+        .modifier(activityStyle(progress: task.progress))
         .floatingBubbleContextMenu(actions: task.download.isComplete ? [
             FavoriteShelfMenuAction(title: "移除此下载任务", perform: { windowProgress.dismissDownload(task) })
         ] : [], iconCenterX: 17 * taskbarContentScale,
@@ -1497,17 +1654,17 @@ struct TaskbarView: View {
         return Button { downloadsExpanded.toggle() } label: {
             HStack(spacing: 5 * taskbarContentScale) {
                 if allDownloadsComplete {
-                    CompletedDownloadIcon(size: 18 * taskbarContentScale)
-                        .frame(width: 21 * taskbarContentScale,
-                            height: 21 * taskbarContentScale)
+                    CompletedDownloadIcon(size: activityIconSize)
+                        .frame(width: activityIconSize,
+                            height: activityIconSize)
                 } else {
                     Image(systemName: "arrow.down.to.line")
                         .font(.system(size: 16 * taskbarContentScale, weight: .semibold))
-                        .frame(width: 21 * taskbarContentScale,
-                            height: 21 * taskbarContentScale)
+                        .frame(width: activityIconSize,
+                            height: activityIconSize)
                 }
                 Text(TaskbarItemSizing.downloadGroupTitle(downloadTasks.count))
-                    .font(.system(size: max(9.5, settings.taskbarItemFontSize) * taskbarContentScale,
+                    .font(.system(size: settings.taskbarItemFontSize * taskbarContentScale,
                         weight: .medium))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -1519,17 +1676,13 @@ struct TaskbarView: View {
             .foregroundStyle(Color.primary)
             .padding(.horizontal, 9 * taskbarContentScale)
             .frame(maxWidth: .infinity)
-            .frame(height: taskbarItemHeight)
-            .background {
-                TaskbarReadableItemSurface(cornerRadius: 7 * taskbarContentScale,
-                    usesOverlapBackground: false,
-                    transparency: settings.nonSelectedItemTransparency)
-            }
+            .frame(height: windowCapsuleHeight)
             .contentShape(RoundedRectangle(cornerRadius: 7 * taskbarContentScale))
         }
         .buttonStyle(.plain)
         .frame(width: TaskbarItemSizing.downloadGroupWidth(count: downloadTasks.count,
             fontSize: settings.taskbarItemFontSize, scale: taskbarContentScale))
+        .modifier(activityStyle(expanded: downloadsExpanded))
         .accessibilityLabel("\(downloadsExpanded ? "收起" : "展开") \(downloadTasks.count) 个下载任务")
         .floatingBubbleWindow(isPresented: $downloadsExpanded) {
             downloadListPopover
@@ -1597,22 +1750,73 @@ struct TaskbarView: View {
         return added
     }
 
-    private var currentMusic: MusicPlayback? { showsControls ? musicPlayback.playback : nil }
+    private var smsShelfSlots: Int {
+        guard !minimalMode, currentCode != nil, showsFavorites,
+              shelfApps.contains(where: { $0.id == SMSCodeStore.appID }) else { return 0 }
+        return Int(ceil(smsWidth / taskbarContentScale / FavoriteMagnificationLayout.itemStep))
+    }
+    private var smsInTaskLane: Bool { !minimalMode && currentCode != nil && smsShelfSlots == 0 }
+    private var currentCode: String? { showsControls ? sms.code : nil }
+    private var smsWidth: CGFloat {
+        sms.width(fontSize: settings.taskbarItemFontSize, iconSize: activityIconSize / taskbarContentScale) * taskbarContentScale
+    }
+    @ViewBuilder private var smsCapsule: some View {
+        if let code = currentCode {
+            let scale = taskbarContentScale
+            HStack(spacing: 5 * scale) {
+                TaskbarApplicationIcon(bundleIdentifier: SMSCodeStore.appID, fallbackIcon: SMSCodeStore.appIcon,
+                    size: activityIconSize)
+                Text(verbatim: code).font(.system(size: settings.taskbarItemFontSize * scale, weight: .medium)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.8).privacySensitive()
+                Button(action: sms.copy) { Image(systemName: "doc.on.doc").frame(width: 22 * scale, height: 26 * scale).contentShape(Rectangle()) }
+                    .help("拷贝验证码").accessibilityLabel("拷贝验证码")
+                Button(action: sms.dismiss) { Image(systemName: "xmark.circle.fill").frame(width: 20 * scale, height: 26 * scale).contentShape(Rectangle()) }
+                    .help("关闭验证码").accessibilityLabel("关闭验证码")
+            }
+            .buttonStyle(.plain).font(.system(size: 11 * scale))
+            .padding(.horizontal, 7 * scale)
+            .frame(width: smsWidth, height: windowCapsuleHeight)
+            .modifier(activityStyle())
+            .frame(height: taskbarBaseHeight)
+            .offset(y: -taskbarVisualLift)
+        }
+    }
+
+    private var syncBadge: PunkBadge? { showsControls ? punk.badge : nil }
+    private var syncWidth: CGFloat { PunkProgress.width * taskbarContentScale }
+    @ViewBuilder private var syncCapsule: some View {
+        if let badge = syncBadge {
+            SyncProgressCapsule(badge: badge, width: syncWidth, height: taskbarItemHeight,
+                scale: taskbarContentScale, fontSize: settings.taskbarItemFontSize,
+                transparency: settings.nonSelectedItemTransparency)
+                .frame(height: taskbarBaseHeight)
+                .offset(y: -taskbarVisualLift)
+        }
+    }
+    private var currentMusic: MusicPlayback? { showsControls ? windowProgress.visibleMusic(musicPlayback.playback) : nil }
     private var musicCapsuleWidth: CGFloat { MusicPlayback.width * taskbarContentScale }
-    private var hasActivityItems: Bool { currentMusic != nil || !downloadTasks.isEmpty }
+    private var hasActivityItems: Bool { smsInTaskLane || syncBadge != nil || currentMusic != nil || !downloadTasks.isEmpty }
 
     @ViewBuilder
     private var musicCapsule: some View {
         if let music = currentMusic {
             MusicPlaybackCapsule(playback: music, width: musicCapsuleWidth,
-                height: taskbarItemHeight, scale: taskbarContentScale, fontSize: settings.taskbarItemFontSize,
-                transparency: settings.nonSelectedItemTransparency,
-                onTransport: { musicPlayback.perform($0, for: music.player) })
+                height: windowCapsuleHeight, scale: taskbarContentScale, fontSize: settings.taskbarItemFontSize,
+                iconSize: activityIconSize,
+                onTransport: {
+                    #if DEBUG
+                    if windowProgress.previewDownload != nil { return }
+                    #endif
+                    musicPlayback.perform($0, for: music.player)
+                })
+                .modifier(activityStyle())
+                .frame(height: taskbarBaseHeight)
+                .offset(y: -taskbarVisualLift)
         }
     }
 
     private var downloadTasks: [BrowserDownloadTask] {
-        settings.layoutMode.isTaskbar && showsControls ? windowProgress.downloads : []
+        settings.layoutMode.isTaskbar && showsControls ? windowProgress.visibleDownloads : []
     }
 
     private func downloadItemWidth(_ task: BrowserDownloadTask) -> CGFloat {
@@ -1659,7 +1863,7 @@ struct TaskbarView: View {
             embedsIcon: embedsIcon,
             waveController: waveController,
             waveSlot: waveSlot,
-            onOpen: onOpenFavorite,
+            onOpen: onOpenFromApplications,
             onQuit: onQuitRecentApp,
             onFavorite: { app in
                 let added = settings.addFavorite(app)
@@ -1709,9 +1913,12 @@ struct TaskbarView: View {
                     if showsFavorites {
                         FavoriteDockView(
                             favorites: shelfApps,
+                            smsSlots: smsShelfSlots,
+                            smsTask: smsShelfSlots > 0 ? AnyView(smsCapsule) : nil,
                             transientAppIDs: Set((settings.dockTransientApps + extraSingleIconApps).map(\.id)),
                             folders: settings.layoutMode.isTaskbar && showsControls
                                 ? settings.favoriteFolders : [],
+                            voiceChatAppIDs: activeWeChatVoiceChatAppIDs,
                             showsTrash: settings.layoutMode.isTaskbar && showsControls,
                             showsApplications: showsRecentApps,
                             isApplicationsPopoverPresented: recentAppPopoverState.isPresented,
@@ -1730,7 +1937,7 @@ struct TaskbarView: View {
                             reducesMotion: reducesTaskbarMotion,
                             hitRegionWidth: settings.layoutMode.isTaskbar
                                 ? TaskbarFavoriteLaneLayout.contentWidth(
-                                    appCount: shelfApps.count,
+                                    appCount: shelfApps.count + max(0, smsShelfSlots - 1),
                                     folderCount: showsControls ? settings.favoriteFolders.count : 0,
                                     showsTrash: showsControls,
                                     showsApplications: showsRecentApps) * taskbarPanelScale
@@ -1804,7 +2011,7 @@ struct TaskbarView: View {
                         .fixedSize(horizontal: true, vertical: false)
                         .frame(width: settings.layoutMode.isTaskbar
                             ? TaskbarFavoriteLaneLayout.contentWidth(
-                                appCount: shelfApps.count,
+                                appCount: shelfApps.count + max(0, smsShelfSlots - 1),
                                 folderCount: showsControls ? settings.favoriteFolders.count : 0,
                                 showsTrash: showsControls,
                                 showsApplications: showsRecentApps) * taskbarPanelScale
@@ -1834,11 +2041,10 @@ struct TaskbarView: View {
                         Spacer(minLength: 0)
                     } else if !windows.isEmpty || hasActivityItems {
                         taskItemLane { availableWidth in
-                        let autoCollapsed = autoCollapsedAppKeys(for: availableWidth)
-                        let itemWidths = taskItemWidths(for: geometry.size.width
-                            - (settings.layoutMode.isTaskbar ? 2 * effectiveSideInset : 0),
-                            autoCollapsed: autoCollapsed)
+                        let (autoCollapsed, itemWidths) = fittedTaskLayout(for: availableWidth)
                         HStack(spacing: taskbarItemSpacing) {
+                            if smsInTaskLane { smsCapsule }
+                            syncCapsule
                             musicCapsule
                             if downloadTasks.count > 3 { downloadGroupButton }
                             ForEach(downloadTasks.count > 3 ? [] : downloadTasks) { task in
@@ -1954,66 +2160,88 @@ struct TaskbarView: View {
         return taskWindowMenuActions(for: representative, groupWindows: group.windows, isCollapsedGroup: true)
     }
 
-    private func autoCollapsedAppKeys(for availableWidth: CGFloat) -> Set<String> {
-        guard settings.layoutMode.isTaskbar, !appGroups.isEmpty else { return [] }
+    private func fittedTaskLayout(for availableWidth: CGFloat) -> (Set<String>, [String: CGFloat]) {
+        let apps = appGroups
+        guard !apps.isEmpty else { return ([], [:]) }
         let scale = taskbarPanelScale
         var precedingWidths: [CGFloat]
         if minimalMode {
-            let idleFavorites = settings.displayedFavoriteApps.filter { favorite in
-                !appGroups.contains { $0.id == favorite.id }
-            }.count
-            precedingWidths = Array(repeating: MinimalTaskbarSizing.iconSlotWidth * scale, count: idleFavorites + settings.favoriteFolders.count)
+            let running = Set(apps.map(\.id))
+            let idleFavorites = settings.minimalFavorites(for: windows).filter { !running.contains($0.id) }.count
+            precedingWidths = Array(repeating: MinimalTaskbarSizing.iconSlotWidth * scale,
+                                    count: idleFavorites + settings.favoriteFolders.count
+                                        + apps.filter { settings.needsGroupLauncher($0.id, windows: $0.windows) }.count)
         } else if downloadTasks.count > 3 {
             precedingWidths = [TaskbarItemSizing.downloadGroupWidth(count: downloadTasks.count,
                 fontSize: settings.taskbarItemFontSize, scale: taskbarContentScale)]
         } else {
             precedingWidths = downloadTasks.map(downloadItemWidth)
         }
-        if !minimalMode && currentMusic != nil { precedingWidths.append(musicCapsuleWidth) }
-        let groups = appGroups.map { group in
-            let widths = group.windows.map { window in
-                if minimalMode && !showsAsTaskCapsulesInMinimalMode(group) { return MinimalTaskbarSizing.iconSlotWidth * scale }
-                return taskbarWindowWidth(title: TaskbarItemSizing.displayTitle(window.title,
-                    bundleIdentifier: window.bundleIdentifier))
-            }
-            return TaskbarOverflowGroup(
-                id: group.id, windowCount: group.windows.count,
-                expandedWidth: widths.reduce(0, +)
-                    + CGFloat(max(widths.count - 1, 0)) * taskbarItemSpacing,
-                collapsedWidth: group.windows.contains(where: \.isUURemoteSession)
-                    ? widths.reduce(0, +) + CGFloat(max(widths.count - 1, 0)) * taskbarItemSpacing
-                    : (usesSingleIcon(group) ? MinimalTaskbarSizing.iconSlotWidth * scale
-                       : taskbarWindowWidth(title: "\(group.windows[0].applicationName) (\(group.windows.count))")),
-                isAlreadyCollapsed: baseTaskbarCollapse(group),
-                containsFocusedWindow: group.windows.contains(where: \.isFocused)
-            )
+        if !minimalMode {
+            precedingWidths += apps.filter { settings.needsGroupLauncher($0.id, windows: $0.windows) }
+                .map { _ in MinimalTaskbarSizing.iconSlotWidth * scale }
         }
-        return TaskbarOverflowLayout.additionalCollapsedIDs(
-            groups: groups, precedingItemWidths: precedingWidths,
-            availableWidth: availableWidth, spacing: taskbarItemSpacing,
-            leadingPadding: minimalMode || showsFavorites || showsRecentApps ? 0 : 8 * scale
-        )
+        if smsInTaskLane { precedingWidths.append(smsWidth) }
+        if minimalMode, currentCode != nil {
+            let replacesIcon = apps.contains { $0.id == SMSCodeStore.appID } ||
+                settings.displayedFavoriteApps.contains { $0.id == SMSCodeStore.appID }
+            precedingWidths.append(smsWidth - (replacesIcon ? minimalSlotWidth : 0))
+        }
+        if !minimalMode && syncBadge != nil { precedingWidths.append(syncWidth) }
+        if !minimalMode && currentMusic != nil { precedingWidths.append(musicCapsuleWidth) }
+        let spacing = taskbarItemSpacing
+        let padding: CGFloat = minimalMode || showsFavorites || showsRecentApps ? 0 : 8 * scale
+        let budget = availableWidth - padding - precedingWidths.reduce(0, +)
+            - CGFloat(precedingWidths.count) * spacing
+        let minimum = 40 * scale
+        var expanded = [TaskbarOverflowLayout.Item]()
+        var folded = [String: TaskbarOverflowLayout.Item]()
+        var groups = [TaskbarOverflowGroup]()
+        for group in apps {
+            guard let first = group.windows.first else { continue }
+            let iconOnly = usesSingleIcon(group) || (minimalMode && !showsAsTaskCapsulesInMinimalMode(group))
+            let alreadyCollapsed = baseTaskbarCollapse(group)
+            if iconOnly || alreadyCollapsed {
+                let width = iconOnly ? MinimalTaskbarSizing.iconSlotWidth * scale
+                    : taskbarWindowWidth(title: "\(first.applicationName) (\(group.windows.count))")
+                expanded.append(.init(id: first.id, width: width, minimum: iconOnly ? width : minimum,
+                                      singleWindow: group.windows.count == 1))
+                continue
+            }
+            let bare = minimalMode && !minimalTaskCapsuleEnabled && group.id != WindowModel.weChatAuxiliaryKey && !group.windows.contains(where: \.isUURemoteSession)
+            let items = group.windows.map { window in
+                let widths = settings.taskbarWidths(for: window, scale: scale, bare: bare,
+                    hasProgress: windowProgress.values[window.nativeWindowID] != nil)
+                return TaskbarOverflowLayout.Item(id: window.id, width: widths.base,
+                    minimum: minimum, singleWindow: group.windows.count == 1, preferredWidth: widths.preferred)
+            }
+            expanded.append(contentsOf: items)
+            guard items.count > 1, group.id != WindowModel.weChatAuxiliaryKey, !group.windows.contains(where: \.isUURemoteSession) else { continue }
+            let width = taskbarWindowWidth(title: "\(first.applicationName) (\(items.count))")
+            folded[first.id] = .init(id: first.id, width: width, minimum: minimum, singleWindow: false)
+            groups.append(TaskbarOverflowGroup(id: group.id, windowCount: items.count,
+                expandedWidth: items.reduce(0) { $0 + $1.width } + CGFloat(items.count - 1) * spacing,
+                collapsedWidth: width, isAlreadyCollapsed: false,
+                containsFocusedWindow: group.windows.contains(where: \.isFocused)))
+        }
+        let required = expanded.reduce(0) { $0 + $1.width } + CGFloat(max(0, expanded.count - 1)) * spacing
+        let deficit = required - budget - TaskbarOverflowLayout.singleWindowSavings(expanded)
+        var visible = expanded
+        let collapsed = TaskbarOverflowLayout.additionalCollapsedIDs(groups: groups, deficit: deficit)
+        if !collapsed.isEmpty {
+            let byID = Dictionary(uniqueKeysWithValues: expanded.map { ($0.id, $0) })
+            visible = apps.flatMap { group -> [TaskbarOverflowLayout.Item] in
+                if collapsed.contains(group.id), let first = group.windows.first, let item = folded[first.id] {
+                    return [item]
+                }
+                return group.windows.compactMap { byID[$0.id] }
+            }
+        }
+        return (collapsed, TaskbarOverflowLayout.fittedWidths(visible, availableWidth: budget, spacing: spacing))
     }
 
     private func taskbarWindowWidth(title: String) -> CGFloat {
         settings.taskbarWindowWidth(title: title, scale: taskbarPanelScale)
-    }
-
-    private func taskItemWidths(for totalWidth: CGFloat, autoCollapsed: Set<String>) -> [String: CGFloat] {
-        return Dictionary(uniqueKeysWithValues: appGroups.flatMap { group in
-            group.windows.map { window in
-                let width: CGFloat
-                if usesSingleIcon(group) {
-                    width = MinimalTaskbarSizing.iconSlotWidth * taskbarPanelScale
-                } else {
-                    let title = isCollapsed(group, autoCollapsed: autoCollapsed)
-                        ? "\(window.applicationName) (\(group.windows.count))"
-                        : TaskbarItemSizing.displayTitle(window.title, bundleIdentifier: window.bundleIdentifier)
-                    width = taskbarWindowWidth(title: title)
-                }
-                return (window.id, width)
-            }
-        })
     }
 
     private var taskbarBaseHeight: CGFloat {
@@ -2030,6 +2258,11 @@ struct TaskbarView: View {
 
     private var taskbarItemHeight: CGFloat {
         taskbarBaseHeight - 7 * taskbarPanelScale
+    }
+
+    private var windowCapsuleHeight: CGFloat {
+        let range = DeveloperDebugSettings.taskCapsuleHeightRange
+        return taskbarItemHeight * min(range.upperBound, max(range.lowerBound, taskCapsuleHeightPercent)) / 100
     }
 
     private var taskbarItemSpacing: CGFloat {
@@ -2062,12 +2295,13 @@ struct TaskbarView: View {
     }
 
     private var appGroups: [AppWindowGroup] {
-        let grouped = Dictionary(grouping: orderedWindows, by: \.appKey)
+        let grouped = Dictionary(grouping: orderedWindows) { minimalMode ? $0.minimalGroupKey : $0.appKey }
         var seen = Set<String>()
         return orderedWindows.compactMap { window in
-            guard seen.insert(window.appKey).inserted,
-                  let groupedWindows = grouped[window.appKey] else { return nil }
-            let group = AppWindowGroup(id: window.appKey, windows: groupedWindows)
+            let key = minimalMode ? window.minimalGroupKey : window.appKey
+            guard seen.insert(key).inserted,
+                  let groupedWindows = grouped[key] else { return nil }
+            let group = AppWindowGroup(id: key, windows: groupedWindows)
             if settings.layoutMode == .taskbar, showsFavorites, usesSingleIcon(group) { return nil }
             return group
         }
@@ -2129,16 +2363,7 @@ struct TaskbarView: View {
                     else if let favorite = settings.favoriteApps.first(where: { $0.id == appKey }) {
                         settings.removeFavorite(favorite)
                     }
-                    draggedAppKey = nil
-                    draggedIconMotion = nil
-                    dragTranslation = 0
-                    dragStartAppKeys = nil
-                    dragStartGroupLayout = nil
-                    hoverTargetAppKey = nil
-                    dragDirection = nil
-                    pendingDropToken = nil
-                    pendingDropCandidate = nil
-                    onAppDragChanged(false)
+                    resetAppDrag()
                     onSettingsChanged()
                     return
                 }
@@ -2218,6 +2443,21 @@ struct TaskbarView: View {
         minimalRemoval.cancel()
         minimalDragPreview?.orderOut(nil)
         minimalDragPreview = nil
+    }
+
+    private func resetAppDrag() {
+        draggedAppKey = nil
+        draggedIconMotion = nil
+        dragTranslation = 0
+        dragStartAppKeys = nil
+        dragStartGroupLayout = nil
+        hoverTargetAppKey = nil
+        dragDirection = nil
+        pendingDropToken = nil
+        pendingDropCandidate = nil
+        settlingAppOffsets = [:]
+        isSettlingAppDrag = false
+        onAppDragChanged(false)
     }
 
     private func finishAppReorder(in groups: AppGroupLayout, spacing: CGFloat, reordersFolders: Bool) {
@@ -2301,11 +2541,7 @@ struct TaskbarView: View {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.04) {
-            draggedAppKey = nil
-            dragStartAppKeys = nil
-            dragStartGroupLayout = nil
-            isSettlingAppDrag = false
-            onAppDragChanged(false)
+            resetAppDrag()
         }
     }
 
@@ -2429,15 +2665,21 @@ struct TaskbarView: View {
     private func taskbarAppGroupLayout(itemWidths: [String: CGFloat], autoCollapsed: Set<String>) -> AppGroupLayout {
         if minimalMode {
             let groups = appGroups
-            let keys = settings.orderedMinimalAppKeys(with: groups.map(\.id))
+            let keys = settings.orderedMinimalAppKeys(with: groups.map(\.id) + (currentCode == nil ? [] : [SMSCodeStore.appID]))
             let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
             let widths: [[CGFloat]] = keys.map { key in
+                let showsCode = key == SMSCodeStore.appID && currentCode != nil
+                if showsCode && !(groupsByID[key].map { settings.needsGroupLauncher(key, windows: $0.windows) } ?? false) {
+                    return [smsWidth]
+                }
                 guard let group = groupsByID[key], showsAsTaskCapsulesInMinimalMode(group) else {
                     return [MinimalTaskbarSizing.iconSlotWidth * taskbarContentScale]
                 }
                 let displayed = isCollapsed(group, autoCollapsed: autoCollapsed)
                     ? Array(group.windows.prefix(1)) : group.windows
-                return displayed.map { itemWidths[$0.id] ?? 0 }
+                let launcher = settings.needsGroupLauncher(key, windows: group.windows)
+                    ? [showsCode ? smsWidth : MinimalTaskbarSizing.iconSlotWidth * taskbarContentScale] : []
+                return launcher + displayed.map { itemWidths[$0.id] ?? 0 }
             }
             let frames = TaskbarItemSizing.groupFrames(widths: widths, spacing: taskbarItemSpacing)
             return AppGroupLayout(keys: keys, minXs: frames.map(\.minX), maxXs: frames.map(\.maxX))
@@ -2446,7 +2688,9 @@ struct TaskbarView: View {
         let widths = groups.map { group in
             let displayed = isCollapsed(group, autoCollapsed: autoCollapsed)
                 ? Array(group.windows.prefix(1)) : group.windows
-            return displayed.map { itemWidths[$0.id] ?? 0 }
+            let launcher = settings.needsGroupLauncher(group.id, windows: group.windows)
+                ? [MinimalTaskbarSizing.iconSlotWidth * taskbarContentScale] : []
+            return launcher + displayed.map { itemWidths[$0.id] ?? 0 }
         }
         let frames = TaskbarItemSizing.groupFrames(widths: widths, spacing: taskbarItemSpacing)
         return AppGroupLayout(keys: groups.map(\.id), minXs: frames.map(\.minX), maxXs: frames.map(\.maxX))
@@ -2525,8 +2769,7 @@ private struct TaskbarGlassSurface: NSViewRepresentable {
         let resolvedLeading = waveController?.lastGlassLeading ?? leadingInset
         let resolvedTrailing = waveController?.lastGlassTrailing ?? trailingInset
         view.configure(cornerRadius: cornerRadius, opacity: opacity, tintOpacity: tintOpacity,
-            leadingInset: resolvedLeading, trailingInset: resolvedTrailing,
-            animatesWidthChanges: waveController != nil)
+            leadingInset: resolvedLeading, trailingInset: resolvedTrailing)
     }
 
     static func dismantleNSView(_ view: TaskbarGlassAnchorView, coordinator: ()) {
@@ -2701,13 +2944,74 @@ struct TaskbarPointerHoverTracker: NSViewRepresentable {
 }
 
 /// A stable reading surface above the clear outer glass; labels retain semantic colors.
+private extension View {
+    func activityCapsuleSurface(scale: CGFloat, transparency: Double, progress: Double? = nil) -> some View {
+        let radius = 7 * scale
+        return background {
+            TaskbarReadableItemSurface(cornerRadius: radius, usesOverlapBackground: false,
+                                       transparency: transparency)
+            if let progress {
+                TaskItemProgressFill(value: progress, cornerRadius: radius)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: radius))
+    }
+}
+
+private struct SyncProgressCapsule: View {
+    let badge: PunkBadge
+    let width: CGFloat
+    let height: CGFloat
+    let scale: CGFloat
+    let fontSize: CGFloat
+    let transparency: Double
+    @State private var hovered = false
+
+    var body: some View {
+        Button {
+            NSWorkspace.shared.open(URL(string: "http://127.0.0.1:8384/")!)
+        } label: {
+            HStack(spacing: 7 * scale) {
+                Image(systemName: badge.symbol)
+                    .font(.system(size: 15 * scale, weight: .semibold))
+                    .foregroundStyle(badge.tint)
+                    .frame(width: 18 * scale, height: 18 * scale)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: scale) {
+                    Text("PUNK")
+                        .font(.system(size: max(9.5, fontSize) * scale, weight: .medium))
+                    Text(badge.title)
+                        .font(.system(size: max(8, min(fontSize - 2, 10)) * scale))
+                        .foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let progress = badge.progress {
+                    TaskItemProgressLabel(value: progress, scale: scale)
+                }
+            }
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, 8 * scale)
+            .frame(width: width, height: height)
+            .background(Color.white.opacity(hovered ? 0.10 : 0), in: RoundedRectangle(cornerRadius: 5 * scale))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ActivityCapsuleButtonStyle(scale: scale))
+        .activityCapsuleSurface(scale: scale, transparency: transparency, progress: badge.progress)
+        .onHover { hovered = $0 }
+        .help(badge.detail)
+        .accessibilityHint("打开 Syncthing 管理页面")
+    }
+}
+
 private struct MusicPlaybackCapsule: View {
     let playback: MusicPlayback
     let width: CGFloat
     let height: CGFloat
     let scale: CGFloat
     let fontSize: CGFloat
-    let transparency: Double
+    let iconSize: CGFloat
     let onTransport: (MusicTransport) -> Void
 
     var body: some View {
@@ -2724,12 +3028,12 @@ private struct MusicPlaybackCapsule: View {
                         }
                 }
             }
-            .frame(width: 25 * scale, height: min(25 * scale, height - 4 * scale))
+            .frame(width: iconSize, height: iconSize)
             .clipShape(RoundedRectangle(cornerRadius: 4 * scale))
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1 * scale) {
                 Text(playback.title)
-                    .font(.system(size: max(9.5, fontSize) * scale, weight: .medium))
+                    .font(.system(size: fontSize * scale, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text(playback.artist.isEmpty ? "未知演唱者" : playback.artist)
@@ -2760,10 +3064,6 @@ private struct MusicPlaybackCapsule: View {
         .foregroundStyle(Color.primary)
         .padding(.horizontal, 7 * scale)
         .frame(width: width, height: height)
-        .background {
-            TaskbarReadableItemSurface(cornerRadius: 7 * scale, usesOverlapBackground: false,
-                transparency: transparency)
-        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("音乐播放")
     }
@@ -2783,7 +3083,55 @@ private struct MusicTransportButtonStyle: ButtonStyle {
     }
 }
 
+private struct TaskItemBackground: View {
+    let scale: CGFloat
+    let hovered: Bool
+    let focused: Bool
+    let distinct: Bool
+    let progress: Double?
+    var hiddenBackground = false
+
+    var body: some View {
+        let radius = 7 * scale
+        ZStack {
+            if !hiddenBackground {
+                TaskbarReadableItemSurface(cornerRadius: radius, isHovered: hovered, isFocused: focused,
+                    usesSubtleHoverPill: true, distinctStates: distinct)
+            }
+            if let progress {
+                TaskItemProgressFill(value: progress, cornerRadius: radius)
+            }
+        }
+    }
+}
+
+private struct TaskActivityStyle: ViewModifier {
+    let scale: CGFloat
+    let height: CGFloat
+    let hiddenBackground: Bool
+    let distinct: Bool
+    let transparency: Double
+    let progress: Double?
+    let expanded: Bool
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                TaskItemBackground(scale: scale, hovered: hovered, focused: expanded, distinct: distinct,
+                    progress: progress, hiddenBackground: hiddenBackground)
+                    .frame(height: height)
+            }
+            .opacity(hovered || expanded ? 1 : 1 - transparency * 0.2)
+            .animation(nil, value: hovered)
+            .contentShape(Rectangle())
+            .background(TaskbarPointerHoverTracker { hovered = $0 })
+            .onHover { hovered = $0 }
+    }
+}
+
 private struct TaskbarReadableItemSurface: View {
+    @Environment(\.taskFillDeferred) private var taskFillDeferred
     @ObservedObject private var overlapAppearance = TaskbarOverlapAppearance.shared
     let cornerRadius: CGFloat
     var isHovered = false
@@ -2804,18 +3152,15 @@ private struct TaskbarReadableItemSurface: View {
                 shape.fill(Color.black.opacity(isFocused ? 0.55 : isHovered ? 0.40 : 0.30))
             } else if distinctStates {
                 shape.fill(isFocused ? Color.black.opacity(reduceTransparency ? 0.80 : 0.45)
-                    : Color.white.opacity(isHovered ? 0.20 : 0.09))
-                shape.strokeBorder(Color.white.opacity(isFocused ? 0.26 : 0.10), lineWidth: 0.7)
+                    : Color.white.opacity(isHovered ? 0.20 : 0.055))
+                shape.strokeBorder(Color.white.opacity(isFocused ? 0.26 : 0.065), lineWidth: 0.7)
             } else if usesSubtleHoverPill {
-                if isFocused || isHovered {
-                    if reduceTransparency {
-                        shape.fill(Color(white: isFocused ? 0.25 : 0.36))
-                    } else {
-                        shape.fill(isFocused
-                            ? Color.black.opacity(0.24 * hazeStrength)
-                            : Color.white.opacity(0.12 * hazeStrength))
-                    }
-                }
+                // Keep the same shape mounted when hover and focus change together.
+                let fill = reduceTransparency
+                    ? Color(white: isFocused ? 0.25 : 0.36)
+                    : (isFocused ? Color.black.opacity(0.24 * hazeStrength)
+                                 : Color.white.opacity(0.12 * hazeStrength))
+                shape.fill(isFocused || isHovered ? fill : Color.clear)
             } else if isFocused {
                 shape.fill(colorScheme == .dark
                     ? Color(white: 0.30).opacity((reduceTransparency ? 1 : 0.96) * hazeStrength)
@@ -2832,20 +3177,24 @@ private struct TaskbarReadableItemSurface: View {
                     isFocused ? 0.20 : isHovered ? 0.10 : 0.035), lineWidth: 0.7)
             }
         }
-        .opacity(usesTemporaryBackground || reduceTransparency || isFocused ? 1 : 1 - transparency * 0.4)
+        .transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+        .opacity(taskFillDeferred ? 0 : (usesTemporaryBackground || reduceTransparency || isFocused ? 1 : 1 - transparency * 0.4))
+        .animation(nil, value: taskFillDeferred)
         .allowsHitTesting(false)
     }
 }
 
 private struct TaskbarFocusIndicator: View {
-    let iconWidth: CGFloat
     let scale: CGFloat
+    let rowHeight: CGFloat
+    let capsuleHeight: CGFloat
 
     var body: some View {
-        Capsule().fill(Color(nsColor: .controlAccentColor))
-            .frame(width: iconWidth * 0.88, height: 3.5 * scale)
-            .padding(.bottom, 2 * scale)
-            .allowsHitTesting(false)
+        MinimalTaskDockStyleIndicator(state: .focused, scale: scale)
+            .offset(y: (rowHeight - capsuleHeight) / 2)
     }
 }
 
@@ -2908,6 +3257,7 @@ private struct MinimalTaskDockStyleIndicator: View {
 
 private struct TaskbarCollapsedAppView: View {
     let windows: [WindowModel]
+    let badgeBeforeTitle: Bool
     let profileAvatars: [String: BrowserProfileAvatar]
     let availableWidth: CGFloat
     let itemHeight: CGFloat
@@ -2932,6 +3282,13 @@ private struct TaskbarCollapsedAppView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
+    private var groupBadge: WeChatWindowBadge? {
+        if windows.contains(where: WeChatVoiceChatPolicy.matches) { return .voice }
+        guard let first = windows.first?.weChatBadge,
+              windows.allSatisfy({ $0.weChatBadge == first }) else { return nil }
+        return first
+    }
+
     private var sharedProfileAvatar: BrowserProfileAvatar? {
         guard profileAvatars.count == windows.count, let avatar = profileAvatars.values.first,
               profileAvatars.values.allSatisfy({ $0 == avatar }) else { return nil }
@@ -2941,10 +3298,8 @@ private struct TaskbarCollapsedAppView: View {
     var body: some View {
         let representative = windows.first(where: \.isFocused) ?? windows[0]
         let compact = iconOnly || availableWidth < 70 * contentScale
-        let baseIconSize = ((iconOnly || hidesCapsule) ? FavoriteMagnificationLayout.iconSize
-            : (compact ? 18.0 : 22.0)) * contentScale
-        let iconSize = (iconOnly || hidesCapsule) ? baseIconSize : baseIconSize + 2 * contentScale
-        let capsuleRadius = 7 * contentScale
+        let iconSize = (iconOnly || hidesCapsule ? FavoriteMagnificationLayout.iconSize
+                        : TaskbarItemSizing.capsuleIconSize) * contentScale
         let leadingInset = iconOnly ? 0 : (hidesCapsule ? (compact ? 2 : 3) : (compact ? 2 : 7)) * contentScale
         let trailingInset = iconOnly ? 0 : (hidesCapsule ? (compact ? 2 : 6) : (compact ? 2 : 7)) * contentScale
         let containerHeight = hidesCapsule ? hitHeight : itemHeight
@@ -2961,6 +3316,7 @@ private struct TaskbarCollapsedAppView: View {
                     size: iconSize
                 )
                     .browserProfileAvatar(sharedProfileAvatar, iconSize: iconSize)
+                    .weChatCornerBadge(compact || !badgeBeforeTitle ? groupBadge : nil, iconSize: iconSize)
                     .overlay(alignment: .topTrailing) {
                         if compact && windows.count > 1 {
                             Text("\(windows.count)")
@@ -2972,10 +3328,11 @@ private struct TaskbarCollapsedAppView: View {
                         }
                     }
                 if !compact {
-                    Text(representative.applicationName)
+                    TaskWindowTitle.taskTitle(representative.applicationName, settings: false,
+                        badge: badgeBeforeTitle ? groupBadge : nil, size: taskbarFontSize * contentScale,
+                        shadow: textShadowColor, radius: hidesCapsule ? 1.2 : 1.5)
                         .font(.system(size: taskbarFontSize * contentScale, weight: isFocused ? .semibold : .medium))
                         .foregroundStyle(Color.primary)
-                        .shadow(color: textShadowColor, radius: hidesCapsule ? 1.2 : 1.5)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Text("\(windows.count)")
@@ -2994,29 +3351,22 @@ private struct TaskbarCollapsedAppView: View {
             .frame(maxWidth: .infinity, minHeight: containerHeight, maxHeight: containerHeight)
             .background {
                 if !iconOnly && !hidesCapsule {
-                    ZStack {
-                        TaskbarReadableItemSurface(cornerRadius: capsuleRadius,
-                            isHovered: isHovered, isFocused: isFocused,
-                            usesSubtleHoverPill: true, distinctStates: distinctStates)
-                        if let progress {
-                            TaskItemProgressFill(value: progress, cornerRadius: capsuleRadius)
-                        }
-                    }
-                    .frame(height: itemHeight)
+                    TaskItemBackground(scale: contentScale, hovered: isHovered, focused: isFocused,
+                        distinct: distinctStates, progress: progress)
+                        .frame(height: itemHeight)
                 }
             }
             .overlay(alignment: .bottomLeading) {
                 if hidesCapsule && !iconOnly {
                     if progress == nil {
-                        MinimalTaskDockStyleIndicator(state: isFocused ? .focused : .hasWindow, scale: contentScale)
+                        MinimalTaskDockStyleIndicator(state: .resolve(windows) { _ in isFocused }, scale: contentScale)
                             .frame(width: iconSize)
                             .padding(.leading, leadingInset)
                     }
-                } else if (progress == nil || iconOnly) && isFocused {
-                    TaskbarFocusIndicator(iconWidth: iconOnly ? iconSize * 0.65 : baseIconSize,
-                        scale: contentScale)
-                        .frame(width: iconSize)
-                        .padding(.leading, leadingInset)
+                } else if !iconOnly && progress == nil && isFocused {
+                    TaskbarFocusIndicator(scale: contentScale, rowHeight: hitHeight, capsuleHeight: itemHeight)
+                        .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
+                        .padding(.leading, compact ? 0 : leadingInset + (iconSize - DockIconIndicatorState.focused.size(scale: contentScale).width) / 2)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -3025,6 +3375,13 @@ private struct TaskbarCollapsedAppView: View {
             .scaleEffect(x: 1, y: motion.scale)
             .offset(y: -visualLift - motion.lift)
             .frame(height: hitHeight)
+            .overlay(alignment: .bottom) {
+                if iconOnly {
+                    MinimalTaskDockStyleIndicator(state: .resolve(windows) { _ in isFocused }, scale: contentScale)
+                        .offset(y: -visualLift - motion.lift)
+                        .allowsHitTesting(false)
+                }
+            }
             .background(Color.black.opacity(0.001))
             .contentShape(Rectangle())
         }
@@ -3054,7 +3411,8 @@ private struct TaskbarCollapsedAppView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(windows) { window in
                             FloatingBubbleWindowChoiceRow(
-                                title: TaskbarItemSizing.displayTitle(window.title, bundleIdentifier: window.bundleIdentifier),
+                                title: window.taskbarDisplayTitle,
+                                weChatBadge: window.weChatBadge, isSettingsWindow: window.isSettingsWindow,
                                 profileAvatar: profileAvatars[window.id],
                                 isMinimized: window.isMinimized,
                                 isFocused: window.isFocused,
@@ -3188,13 +3546,13 @@ private struct CompletedDownloadIcon: View {
 }
 
 private struct DownloadTaskItemView: View {
-    private enum HoverRegion { case file, folder, close }
+    private enum HoverRegion { case folder, close }
     let task: BrowserDownloadTask
     let width: CGFloat
     let height: CGFloat
     let scale: CGFloat
     let fontSize: CGFloat
-    let transparency: Double
+    let iconSize: CGFloat
     let onOpenDownloads: () -> Void
     let onOpenFile: (@escaping (Bool) -> Void) -> Void
     let onRevealFile: (@escaping (Bool) -> Void) -> Void
@@ -3217,11 +3575,11 @@ private struct DownloadTaskItemView: View {
             } label: {
                 HStack(spacing: 7 * scale) {
                     if task.download.isComplete {
-                        CompletedDownloadIcon(size: 18 * scale)
+                        CompletedDownloadIcon(size: iconSize)
                     } else {
                         Image(nsImage: DownloadFileIcon.image(for: task.download.localPath ?? task.download.filename))
                         .resizable().scaledToFit()
-                        .frame(width: 18 * scale, height: 18 * scale)
+                        .frame(width: iconSize, height: iconSize)
                         .accessibilityHidden(true)
                     }
                     Text(isOpening ? "正在打开…" : task.download.filename)
@@ -3239,14 +3597,11 @@ private struct DownloadTaskItemView: View {
                 }
                 .padding(.leading, 8 * scale).padding(.trailing, 4 * scale)
                 .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
-                .background(Color.white.opacity(hoveredRegion == .file ? 0.10 : 0),
-                    in: RoundedRectangle(cornerRadius: 5 * scale))
                 .contentShape(Rectangle())
             }
             .accessibilityLabel(task.download.isComplete ? "打开文件：\(task.download.filename)" : "下载：\(task.download.filename)")
             .help(task.download.isComplete ? "打开文件：\(task.download.filename)"
                 : task.browser == .safari ? "切换到 Safari 查看下载" : "打开浏览器下载列表")
-            .onHover { inside in updateHoverRegion(.file, inside: inside) }
             if task.download.isComplete {
                 Button { open(reveal: true) } label: {
                     Image(systemName: "folder")
@@ -3270,19 +3625,10 @@ private struct DownloadTaskItemView: View {
                 .onHover { inside in updateHoverRegion(.close, inside: inside) }
             }
         }
-        .buttonStyle(DownloadTaskButtonStyle(scale: scale))
+        .buttonStyle(ActivityCapsuleButtonStyle(scale: scale))
         .disabled(isOpening)
         .foregroundStyle(Color.primary)
         .frame(width: width, height: height)
-        .background {
-            TaskbarReadableItemSurface(cornerRadius: 7 * scale, usesOverlapBackground: false,
-                transparency: transparency)
-            if let progress = task.progress {
-                TaskItemProgressFill(value: progress, cornerRadius: 7 * scale)
-            }
-        }
-
-        .clipShape(RoundedRectangle(cornerRadius: 7 * scale))
     }
 
     private func updateHoverRegion(_ region: HoverRegion, inside: Bool) {
@@ -3291,7 +3637,7 @@ private struct DownloadTaskItemView: View {
     }
 }
 
-private struct DownloadTaskButtonStyle: ButtonStyle {
+private struct ActivityCapsuleButtonStyle: ButtonStyle {
     let scale: CGFloat
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -3318,7 +3664,7 @@ private struct UURemoteConnectionLight: View {
     var body: some View {
         Circle()
             .fill(color)
-            .overlay(Circle().strokeBorder(.white.opacity(0.52), lineWidth: max(0.7, size * 0.14)))
+            .overlay(Circle().strokeBorder(.white, lineWidth: max(0.7, size * 0.085)))
             .frame(width: size, height: size)
             .help(metrics.help)
             .accessibilityLabel(metrics.help)
@@ -3327,6 +3673,7 @@ private struct UURemoteConnectionLight: View {
 
 struct WindowTaskItemView: View {
     let window: WindowModel
+    var badgeBeforeTitle = false
     var profileAvatar: BrowserProfileAvatar? = nil
     let availableWidth: CGFloat
     var nonSelectedItemTransparency: Double = 0
@@ -3346,11 +3693,17 @@ struct WindowTaskItemView: View {
     private var isFocused: Bool { focusOverride ?? window.isFocused }
 
     private var taskItemTitle: String {
-        TaskbarItemSizing.displayTitle(window.title, bundleIdentifier: window.bundleIdentifier)
+        let title = window.taskbarDisplayTitle
+        let insets = TaskbarItemSizing.titleInsets(fontSize: taskbarFontSize, scale: contentScale,
+            marked: false, bare: hidesCapsule, progress: progress != nil && availableWidth >= 105 * contentScale)
+        // A separate badge occupies the same column on both lines. Only the
+        // inline settings gear participates in the first line's text metrics.
+        let badgeWidth = badgeBeforeTitle && window.weChatBadge != nil ? taskbarFontSize * contentScale * 1.18 : 0
+        return TaskbarItemSizing.balancedTitle(title, width: availableWidth - insets - badgeWidth,
+            size: taskbarFontSize * contentScale, marked: window.isSettingsWindow)
     }
 
     var body: some View {
-        let capsuleRadius = 7 * contentScale
         let showsTitle = availableWidth >= textVisibilityWidth
         let leadingInset = (hidesCapsule ? (showsTitle ? 3 : 2) : (showsTitle ? 8 : 3)) * contentScale
         let trailingInset = (hidesCapsule ? (showsTitle ? 6 : 2) : (showsTitle ? 8 : 3)) * contentScale
@@ -3366,6 +3719,7 @@ struct WindowTaskItemView: View {
                 size: resolvedIconSize
             )
                 .browserProfileAvatar(profileAvatar, iconSize: resolvedIconSize)
+                .weChatCornerBadge(showsTitle && badgeBeforeTitle ? nil : window.weChatBadge, iconSize: resolvedIconSize)
                 .overlay(alignment: .bottomTrailing) {
                     if window.isUURemoteSession {
                         UURemoteConnectionLight(metrics: window.uuRemoteMetrics ?? .init(),
@@ -3386,18 +3740,14 @@ struct WindowTaskItemView: View {
                 }
                 .opacity(1)
             if availableWidth >= textVisibilityWidth {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(taskItemTitle)
-                        .font(.system(
-                            size: taskbarFontSize * contentScale,
-                            weight: isFocused ? .semibold : .medium
-                        ))
-                        .foregroundStyle(Color.primary)
-                        .shadow(color: textShadowColor, radius: hidesCapsule ? 1.2 : 1.5)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                TaskWindowTitle.taskTitle(taskItemTitle, settings: window.isSettingsWindow,
+                                          badge: badgeBeforeTitle ? window.weChatBadge : nil,
+                                             size: taskbarFontSize * contentScale, shadow: textShadowColor, radius: hidesCapsule ? 1.2 : 1.5)
+                    .font(.system(size: taskbarFontSize * contentScale, weight: isFocused ? .semibold : .medium))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let progress, availableWidth >= 105 * contentScale {
                 TaskItemProgressLabel(value: progress, scale: contentScale)
@@ -3408,27 +3758,22 @@ struct WindowTaskItemView: View {
         .frame(maxWidth: .infinity, minHeight: containerHeight, maxHeight: containerHeight, alignment: availableWidth < textVisibilityWidth ? .center : .leading)
         .background {
             if !hidesCapsule {
-                ZStack {
-                    TaskbarReadableItemSurface(cornerRadius: capsuleRadius,
-                        isHovered: isHovered, isFocused: isFocused, usesSubtleHoverPill: true, distinctStates: distinctStates)
-                    if let progress {
-                        TaskItemProgressFill(value: progress, cornerRadius: capsuleRadius)
-                    }
-                }
-                .frame(height: itemHeight)
+                TaskItemBackground(scale: contentScale, hovered: isHovered, focused: isFocused,
+                    distinct: distinctStates, progress: progress)
+                    .frame(height: itemHeight)
             }
         }
         .overlay(alignment: .bottomLeading) {
             if hidesCapsule {
                 if progress == nil {
-                    MinimalTaskDockStyleIndicator(state: isFocused ? .focused : .hasWindow, scale: contentScale)
+                    MinimalTaskDockStyleIndicator(state: .resolve([window]) { _ in isFocused }, scale: contentScale)
                         .frame(width: resolvedIconSize)
                         .padding(.leading, leadingInset)
                 }
             } else if progress == nil && isFocused {
-                TaskbarFocusIndicator(iconWidth: baseIconSize, scale: contentScale)
-                    .frame(width: resolvedIconSize)
-                    .padding(.leading, leadingInset)
+                TaskbarFocusIndicator(scale: contentScale, rowHeight: taskbarBaseHeight, capsuleHeight: itemHeight)
+                    .frame(maxWidth: .infinity, alignment: showsTitle ? .leading : .center)
+                    .padding(.leading, showsTitle ? leadingInset + (resolvedIconSize - DockIconIndicatorState.focused.size(scale: contentScale).width) / 2 : 0)
             }
         }
         .overlay(alignment: .bottom) {
@@ -3460,11 +3805,7 @@ struct WindowTaskItemView: View {
         NSImage(named: NSImage.applicationIconName) ?? NSImage(size: NSSize(width: 24, height: 24))
     }
 
-    private var iconSize: CGFloat { baseIconSize + 3 * contentScale }
-
-    private var baseIconSize: CGFloat {
-        (availableWidth < 48 * contentScale ? 16.0 : 18.0) * contentScale
-    }
+    private var iconSize: CGFloat { TaskbarItemSizing.capsuleIconSize * contentScale }
 
     private var textVisibilityWidth: CGFloat {
         72 * contentScale
@@ -4086,6 +4427,7 @@ private struct RecentApplicationsPopoverContentView: View {
     let onUnfavorite: (FavoriteApp) -> Void
     let onPointerHoverChanged: (Bool) -> Void
 
+    @State private var selectedID: String?
     @State private var searchQuery = ""
     @State private var hoverCoordinator = FloatingListHoverCoordinator()
     @State private var draggedPinID: String?
@@ -4137,13 +4479,27 @@ private struct RecentApplicationsPopoverContentView: View {
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                FloatingBubbleSearchBar(
-                    placeholder: "搜索所有应用程序",
-                    query: $searchQuery,
-                    focusRequest: popoverState.searchFocusRequest,
-                    fontSize: 13.5,
-                    height: 32
-                )
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    ApplicationSearchInput(query: $searchQuery, focusRequest: popoverState.searchFocusRequest,
+                        move: { step in
+                            guard !matching.isEmpty else { return }
+                            let index = matching.firstIndex { $0.id == selectedID } ?? -1
+                            selectedID = matching[min(matching.count - 1, max(0, index + step))].id
+                        }, submit: {
+                            guard let app = matching.first(where: { $0.id == selectedID }) ?? matching.first else { return }
+                            popoverState.isPresented = false
+                            onOpen(app)
+                        }, dismiss: { popoverState.isPresented = false })
+                    if !searchQuery.isEmpty {
+                        Button { searchQuery = ""; popoverState.searchFocusRequest = UUID() } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }.buttonStyle(.plain).accessibilityLabel("清除搜索")
+                    }
+                }
+                .padding(.horizontal, 9).frame(height: 32)
+                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                .onChange(of: searchQuery) { _ in selectedID = nil }
                 Button {
                     popoverState.isPresented = false
                     NSWorkspace.shared.open(Self.applicationsFolder)
@@ -4162,6 +4518,7 @@ private struct RecentApplicationsPopoverContentView: View {
                 .accessibilityLabel("打开应用程序文件夹")
             }
             DockNativeMenuSeparator(horizontalInset: 0, totalHeight: 13)
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     if query.isEmpty {
@@ -4214,6 +4571,10 @@ private struct RecentApplicationsPopoverContentView: View {
                 }
             }
             .frame(height: 458)
+            .onChange(of: selectedID) { id in
+                if let id { proxy.scrollTo(id) }
+            }
+            }
         }
         .frame(width: 315)
         .padding(12)
@@ -4305,6 +4666,12 @@ private struct RecentApplicationsPopoverContentView: View {
                             }
                         )
                         .equatable()
+                        .background {
+                            if application.id == selectedID {
+                                RoundedRectangle(cornerRadius: 9).fill(Color.accentColor.opacity(0.26))
+                            }
+                        }
+                        .id(application.id)
 
                         if showsPin {
                             row
@@ -4611,6 +4978,8 @@ private struct RecentApplicationListRowView: View, Equatable {
 private struct MinimalIconRowTracker: NSViewRepresentable {
     let slotCenters: [CGFloat?]
     let hitRanges: [Range<CGFloat>?]
+    let taskRanges: [String: Range<CGFloat>]
+    let taskOrigin: CGFloat
     let virtualSlots: Set<Int>
     let virtualExitWidth: CGFloat
     let virtualExitFalloff: CGFloat
@@ -4632,6 +5001,8 @@ private struct MinimalIconRowTracker: NSViewRepresentable {
         view.virtualExitFalloff = virtualExitFalloff
         view.virtualEnterWidth = virtualEnterWidth
         view.virtualEnterFalloff = virtualEnterFalloff
+        view.taskRanges = taskRanges
+        view.taskOrigin = taskOrigin
         view.setFrameCallback(isFrozen ? nil : onFrame)
         view.updateSlots(centers: slotCenters, hitRanges: hitRanges,
             virtualSlots: virtualSlots, tracksPosition: tracksPosition)
@@ -4656,6 +5027,7 @@ private struct MinimalIconRowTracker: NSViewRepresentable {
             let resumes = onFrame == nil && callback != nil
             onFrame = callback
             if callback == nil {
+                taskDwell = TaskHoverDwell()
                 stopClock()
             } else if resumes {
                 needsFrameDelivery = true
@@ -4676,6 +5048,11 @@ private struct MinimalIconRowTracker: NSViewRepresentable {
         private var waveDisplayLink: AnyObject?
         private var fallbackTimer: Timer?
         private var settledHoverTimer: Timer?
+        var taskRanges: [String: Range<CGFloat>] = [:]
+        var taskOrigin: CGFloat = 0
+        private var taskDwell = TaskHoverDwell()
+        private var suppressedByDwell = false
+        private var returningAfterDwell = false
         private var tracking: NSTrackingArea?
         private weak var observedClipView: NSClipView?
         private var needsFrameReset = false
@@ -4782,6 +5159,9 @@ private struct MinimalIconRowTracker: NSViewRepresentable {
         }
 
         private func sampleHover() -> MinimalIconHover? {
+            suppressedByDwell = false
+            var taskID: String?
+            defer { if taskID == nil { taskDwell = TaskHoverDwell() } }
             guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else {
                 enteredVirtualFromRealIcon = false
                 return nil
@@ -4796,6 +5176,16 @@ private struct MinimalIconRowTracker: NSViewRepresentable {
             guard inBaseBar || overMagnified else {
                 enteredVirtualFromRealIcon = false
                 return nil
+            }
+            // Use the resting hit ranges so the return animation cannot restart its own timer.
+            if tracksPosition, inBaseBar, !followsDrag {
+                let x = point.x - taskOrigin
+                taskID = taskRanges.first { $0.value.contains(x) }?.key
+                if taskDwell.suppressesWave(over: taskID, now: CACurrentMediaTime()) {
+                    suppressedByDwell = true
+                    enteredVirtualFromRealIcon = false
+                    return nil
+                }
             }
             if let slot = hitRanges.firstIndex(where: { $0?.contains(point.x) == true }),
                let center = slotCenters[slot] {
@@ -4856,6 +5246,8 @@ private struct MinimalIconRowTracker: NSViewRepresentable {
             settledHoverTimer = nil
             if #available(macOS 14, *) {
                 let link = displayLink(target: self, selector: #selector(displayTick(_:)))
+                let fps = Float(max(1, window?.screen?.maximumFramesPerSecond ?? 60))
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
                 link.add(to: .main, forMode: .common)
                 waveDisplayLink = link
             } else {
@@ -4952,10 +5344,12 @@ private struct MinimalIconRowTracker: NSViewRepresentable {
                 transitionStartedAt = time
                 transitionID &+= 1
             }
+            if hover != nil && newHover == nil { returningAfterDwell = suppressedByDwell }
+            if newHover != nil { returningAfterDwell = false }
             hover = newHover
             let exiting = hover == nil
             let target: CGFloat = exiting ? 0 : 1
-            let eased = FavoriteMagnificationTiming.progress(elapsed: time - transitionStartedAt, exiting: exiting)
+            let eased = FavoriteMagnificationTiming.progress(elapsed: time - transitionStartedAt, exiting: exiting, afterDwell: returningAfterDwell)
             let progress = startProgress + (target - startProgress) * eased
             if let hover { pointer = hover }
             else if progress == 0 { pointer = nil }
@@ -5201,8 +5595,15 @@ enum FavoriteShelfItem: Identifiable {
 
 private struct FavoriteDockView: View {
     let favorites: [FavoriteApp]
+    let smsSlots: Int
+    let smsTask: AnyView?
+    private var smsIndex: Int? {
+        guard smsSlots > 0 else { return nil }
+        return items.firstIndex { $0.id == "drop-gap:sms:0" }
+    }
     let transientAppIDs: Set<String>
     let folders: [FavoriteFolder]
+    let voiceChatAppIDs: Set<String>
     let showsTrash: Bool
     var showsApplications: Bool = false
     var isApplicationsPopoverPresented: Bool = false
@@ -5280,6 +5681,9 @@ private struct FavoriteDockView: View {
                                at: appInsertIndex)
             folderItems.insert(contentsOf: (0..<insertion.folderCount).map { .insertionGap("folder:\($0)") },
                                at: min(insertion.folderIndex, folderItems.count))
+        }
+        if smsSlots > 0, let index = movableApps.firstIndex(where: { $0.id == SMSCodeStore.appID }) {
+            movableApps.replaceSubrange(index...index, with: (0..<smsSlots).map { .insertionGap("sms:\($0)") })
         }
         let allApps = finderApps + movableApps
         let folderSection = folderItems + (showsApplications ? [.applications] : [])
@@ -5456,6 +5860,7 @@ private struct FavoriteDockView: View {
                 calendarIconDate: calendarIconDate,
                 indicatorStates: indicatorStates,
                 badgeLabels: badgeLabels,
+                voiceChatAppIDs: voiceChatAppIDs,
                 sizeScale: sizeScale,
                 peakScale: peakScale,
                 visualLift: visualLift,
@@ -5473,6 +5878,10 @@ private struct FavoriteDockView: View {
         }
         .overlay(alignment: .bottom) {
             FavoriteShelfInteractionView(
+                passthroughRange: smsIndex.map { index in
+                    let start = CGFloat(index) * itemStep + hoverSafetyWidth
+                    return start..<(start + CGFloat(smsSlots) * itemStep)
+                },
                 shelfInset: hoverSafetyWidth,
                 shelfWidth: hitRegionWidth ?? .greatestFiniteMagnitude,
                 shelfHeight: SettingsStore.layoutReferenceTaskbarHeight * sizeScale,
@@ -5484,6 +5893,9 @@ private struct FavoriteDockView: View {
                     ? min(CGFloat(min(max(virtualIconEnterWidth, 0), 120)) * sizeScale, hoverSafetyWidth) : 0,
                 virtualEnterFalloff: CGFloat(min(max(virtualIconEnterFalloff, 0.5), 4.0)),
                 isExternallyPaused: isApplicationsPopoverPresented || folderPopoverState.isPresented,
+                onTaskEdgeSettle: {
+                    if draggedFavoriteID == nil { visualController.updatePointer(nil, afterDwell: true) }
+                },
                 onLocationChange: { location, virtualFalloff in
                     guard draggedFavoriteID == nil else { return }
                     let isHovered = location != nil
@@ -5637,6 +6049,12 @@ private struct FavoriteDockView: View {
                 + 2 * hoverSafetyWidth,
                 height: SettingsStore.layoutReferenceTaskbarHeight * sizeScale
                     + FavoriteMagnificationLayout.headroom(for: sizeScale, peakScale: peakScale))
+        }
+        .overlay(alignment: .leading) {
+            if let smsTask, let index = smsIndex {
+                smsTask.frame(width: CGFloat(smsSlots) * itemStep)
+                    .offset(x: CGFloat(index) * itemStep)
+            }
         }
         .contentShape(Rectangle())
         .onChange(of: hoverFeedbackEnabled) { enabled in
@@ -5922,8 +6340,8 @@ private struct FavoriteDockView: View {
 final class FavoriteDockVisualController {
     weak var view: FavoriteDockVisualView.DrawingView?
 
-    func updatePointer(_ x: CGFloat?, proximity: CGFloat = 1) {
-        view?.updatePointer(x, proximity: proximity)
+    func updatePointer(_ x: CGFloat?, proximity: CGFloat = 1, afterDwell: Bool = false) {
+        view?.updatePointer(x, proximity: proximity, afterDwell: afterDwell)
     }
 
     func setMagnificationPaused(_ paused: Bool) {
@@ -5937,6 +6355,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
     let calendarIconDate: Date
     let indicatorStates: [String: DockIconIndicatorState]
     let badgeLabels: [String: String]
+    let voiceChatAppIDs: Set<String>
     let sizeScale: CGFloat
     let peakScale: CGFloat
     let visualLift: CGFloat
@@ -5960,6 +6379,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             calendarIconDate: calendarIconDate,
             indicatorStates: indicatorStates,
             badgeLabels: badgeLabels,
+            voiceChatAppIDs: voiceChatAppIDs,
             sizeScale: sizeScale,
             peakScale: peakScale,
             visualLift: visualLift,
@@ -5982,6 +6402,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             calendarIconDate: calendarIconDate,
             indicatorStates: indicatorStates,
             badgeLabels: badgeLabels,
+            voiceChatAppIDs: voiceChatAppIDs,
             sizeScale: sizeScale,
             peakScale: peakScale,
             visualLift: visualLift,
@@ -6004,8 +6425,12 @@ struct FavoriteDockVisualView: NSViewRepresentable {
         var onResizeTaskbarHeight: ((CGFloat) -> Void)?
         private var lastReportedBounds: (CGFloat, CGFloat)?
         private let separatorResizer = DockSeparatorHeightResizer()
-        static func highResolutionIcon(for item: FavoriteShelfItem, date: Date) -> CGImage? {
+        static func highResolutionIcon(for item: FavoriteShelfItem, date: Date,
+                                       showsVoiceBadge: Bool = false) -> CGImage? {
             let image = item.icon(for: date)
+            if showsVoiceBadge, item.app != nil {
+                return WeChatVoiceChatPolicy.iconWithBadge(image)
+            }
             if item.trashIsFull != nil,
                let lightAppearance = NSAppearance(named: .aqua) {
                 var lightTrashIcon: CGImage?
@@ -6053,6 +6478,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
         private var isMagnificationPaused = false
         private var indicatorStates: [String: DockIconIndicatorState] = [:]
         private var badgeLabels: [String: String] = [:]
+        private var voiceChatAppIDs: Set<String> = []
         private var sizeScale: CGFloat = 1
         private var peakScale: CGFloat = FavoriteMagnificationLayout.maximumScale
         private var visualLift: CGFloat = 0
@@ -6073,6 +6499,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
         private var entryStates: [EntryState] = []
         private var entryStartedAt: CFTimeInterval?
         private var isExitingMagnification = false
+        private var returningAfterDwell = false
         private var entryTimer: Timer?
         private var entryDisplayLink: AnyObject?
         private var mouseDownMonitor: Any?
@@ -6321,6 +6748,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             calendarIconDate: Date,
             indicatorStates: [String: DockIconIndicatorState],
             badgeLabels: [String: String],
+            voiceChatAppIDs: Set<String>,
             sizeScale: CGFloat,
             peakScale: CGFloat,
             visualLift: CGFloat,
@@ -6341,6 +6769,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             let namesChanged = names != favoriteNames
             let indicatorsChanged = favoritesChanged || self.indicatorStates != indicatorStates
             let badgesChanged = favoritesChanged || self.badgeLabels != badgeLabels
+            let voiceChatChanged = self.voiceChatAppIDs != voiceChatAppIDs
             let sizeChanged = self.sizeScale != sizeScale || self.peakScale != peakScale
                 || self.visualLift != visualLift
             let retainedIDs = Set(favoriteIDs)
@@ -6361,7 +6790,9 @@ struct FavoriteDockVisualView: NSViewRepresentable {
                 iconLayers = items.map { item in
                     if let existing = oldIcons[item.id] { return existing }
                     let icon = DockIconLayerShared.makeIconLayer(
-                        contents: item.isSeparator ? nil : Self.highResolutionIcon(for: item, date: calendarIconDate),
+                        contents: item.isSeparator ? nil : Self.highResolutionIcon(
+                            for: item, date: calendarIconDate,
+                            showsVoiceBadge: voiceChatAppIDs.contains(item.id)),
                         backingScale: backingScale
                     )
                     if item.isSeparator {
@@ -6392,6 +6823,15 @@ struct FavoriteDockVisualView: NSViewRepresentable {
                 iconLayers[index].contents = Self.highResolutionIcon(
                     for: items[index], date: calendarIconDate)
             }
+            if voiceChatChanged {
+                for (index, item) in items.enumerated() where item.app != nil {
+                    let wasActive = self.voiceChatAppIDs.contains(item.id)
+                    let isActive = voiceChatAppIDs.contains(item.id)
+                    guard wasActive != isActive else { continue }
+                    iconLayers[index].contents = Self.highResolutionIcon(
+                        for: item, date: calendarIconDate, showsVoiceBadge: isActive)
+                }
+            }
             if calendarDayChanged {
                 for (index, item) in items.enumerated() {
                     guard let app = item.app, CalendarLiveIcon.isCalendar(app) else { continue }
@@ -6406,7 +6846,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             let nextSlotShifts = dragSlotShifts.map(CGFloat.init)
             let slotShiftsChanged = nextSlotShifts != slotShiftTargets
             guard indicatorsChanged || badgesChanged || namesChanged || trashChanged
-                    || calendarDayChanged
+                    || voiceChatChanged || calendarDayChanged
                     || sizeChanged || dragOffsetsChanged || slotShiftsChanged
                     || self.draggedFavoriteID != draggedFavoriteID
                     || self.isSettlingDrag != isSettlingDrag
@@ -6414,6 +6854,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             let previousIndicatorStates = self.indicatorStates
             self.indicatorStates = indicatorStates
             self.badgeLabels = badgeLabels
+            self.voiceChatAppIDs = voiceChatAppIDs
             self.sizeScale = sizeScale
             self.peakScale = peakScale
             self.visualLift = visualLift
@@ -6524,7 +6965,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             DockIconLayerShared.configureBadgeLayer(badge, label: label, sizeScale: sizeScale, backingScale: backingScale)
         }
 
-        func updatePointer(_ x: CGFloat?, proximity: CGFloat = 1) {
+        func updatePointer(_ x: CGFloat?, proximity: CGFloat = 1, afterDwell: Bool = false) {
             guard !isMagnificationPaused else { return }
             let clampedProximity = min(1, max(0, proximity))
             guard pointerX != x || abs(pointerProximity - clampedProximity) > 0.0005 else { return }
@@ -6542,10 +6983,13 @@ struct FavoriteDockVisualView: NSViewRepresentable {
                 (iconLayers + indicatorLayers + badgeLayers).forEach { $0.removeAllAnimations() }
                 entryStartedAt = CACurrentMediaTime()
                 isExitingMagnification = x == nil
+                returningAfterDwell = afterDwell && x == nil
                 if #available(macOS 14, *) {
                     (entryDisplayLink as? CADisplayLink)?.invalidate()
                     entryDisplayLink = nil
                     let link = displayLink(target: self, selector: #selector(entryDisplayTick))
+                    let fps = Float(max(1, window?.screen?.maximumFramesPerSecond ?? 60))
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
                     link.add(to: .main, forMode: .common)
                     entryDisplayLink = link
                 } else {
@@ -6591,9 +7035,8 @@ struct FavoriteDockVisualView: NSViewRepresentable {
 
         private func advanceEntryAnimation() {
             guard let entryStartedAt else { stopEntryAnimation(); return }
-            let duration = isExitingMagnification
-                ? FavoriteMagnificationTiming.exitDuration : FavoriteMagnificationTiming.entryDuration
-            if CACurrentMediaTime() - entryStartedAt >= duration {
+            if FavoriteMagnificationTiming.progress(elapsed: CACurrentMediaTime() - entryStartedAt,
+                exiting: isExitingMagnification, afterDwell: returningAfterDwell) >= 1 {
                 stopEntryAnimation()
             }
             updateLayers(animated: false)
@@ -6637,7 +7080,7 @@ struct FavoriteDockVisualView: NSViewRepresentable {
             let entryProgress: CGFloat
             if let entryStartedAt {
                 entryProgress = FavoriteMagnificationTiming.progress(
-                    elapsed: CACurrentMediaTime() - entryStartedAt, exiting: isExitingMagnification)
+                    elapsed: CACurrentMediaTime() - entryStartedAt, exiting: isExitingMagnification, afterDwell: returningAfterDwell)
             } else {
                 entryProgress = 1
             }

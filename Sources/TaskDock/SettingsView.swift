@@ -57,6 +57,12 @@ struct SettingsView: View {
     @ObservedObject private var updateChecker = UpdateChecker.shared
     @State private var selectedTab: SettingsTab = .general
     @AppStorage(DeveloperDebugSettings.entryVisibleKey) private var developerEntryVisible = false
+    @AppStorage(DeveloperDebugSettings.iconScaleMillisecondsKey)
+    private var iconScaleMilliseconds = DeveloperDebugSettings.defaultIconScaleMilliseconds
+    @AppStorage(DeveloperDebugSettings.collapseMillisecondsKey)
+    private var collapseMilliseconds = DeveloperDebugSettings.defaultCollapseMilliseconds
+    @AppStorage(DeveloperDebugSettings.capsuleToIconAnimationKey) private var capsuleToIconAnimation = true
+    @AppStorage(DeveloperDebugSettings.taskCapsuleHeightKey) private var taskCapsuleHeightPercent = DeveloperDebugSettings.defaultTaskCapsuleHeightPercent
     @AppStorage(DeveloperDebugSettings.minimalTaskCapsuleEnabledKey) private var minimalTaskCapsuleEnabled = true
     @AppStorage(MinimizeShortcutSettings.keyCodeKey) private var minimizeKeyCode = Int(MinimizeShortcutSettings.defaultKeyCode)
     @AppStorage(MinimizeShortcutSettings.modifiersKey) private var minimizeModifiers = Int(MinimizeShortcutSettings.defaultModifiers)
@@ -175,6 +181,49 @@ struct SettingsView: View {
             settingsSection(title: "任务项长度") {
                 taskbarMaximumWidthSlider
             }
+            settingsSection(title: "任务栏留白与文字") {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("任务栏两侧留白")
+                            Spacer()
+                            Text("\(Int(settings.taskbarSideInset.rounded())) pt")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        ReleaseTunedSlider(
+                            value: $settings.taskbarSideInset,
+                            in: SettingsStore.taskbarSideInsetRange,
+                            defaultValue: ReleaseTunedSlider.preset("taskdock.taskbarLeadingInset", fallback: 88)
+                        )
+                        .accessibilityLabel("任务栏两侧留白")
+                        .onChange(of: settings.taskbarSideInset) { _ in onLayoutChanged() }
+                        HStack {
+                            Text("窄")
+                            Spacer()
+                            Text("宽")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Text("任务项文字大小")
+                        Spacer()
+                        Picker("任务项文字大小", selection: $settings.taskbarItemFontSize) {
+                            ForEach(SettingsStore.taskbarItemFontSizes, id: \.self) { size in
+                                Text("\(Int(size)) pt").tag(size)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .onChange(of: settings.taskbarItemFontSize) { _ in onVisualChanged() }
+                    }
+                }
+            }
             settingsSection(title: "底栏与胶囊细节") {
                 settingsToggle(
                     title: "Dock 模式显示任务项胶囊",
@@ -184,6 +233,68 @@ struct SettingsView: View {
                         set: { minimalTaskCapsuleEnabled = $0; onLayoutChanged() }
                     )
                 )
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("任务项胶囊高度")
+                        Spacer()
+                        Text("\(Int(taskCapsuleHeightPercent.rounded()))%")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    ReleaseTunedSlider(value: Binding(
+                        get: { taskCapsuleHeightPercent },
+                        set: { taskCapsuleHeightPercent = $0.rounded() }
+                    ), in: DeveloperDebugSettings.taskCapsuleHeightRange, defaultValue: DeveloperDebugSettings.defaultTaskCapsuleHeightPercent)
+                    .accessibilityLabel("任务项胶囊高度")
+                    .accessibilityValue("\(Int(taskCapsuleHeightPercent.rounded()))%")
+                    Text("窗口、下载、音乐和短信任务项共用，默认 82%，100% 为原始高度。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
+                settingsToggle(
+                    title: "Dock 模式任务栏与任务项动画",
+                    description: "任务栏伸缩与任务项展开、收起同步，共用下方时长。",
+                    isOn: $capsuleToIconAnimation
+                )
+                VStack(spacing: 4) {
+                    HStack {
+                        Text("任务栏与任务项动画时长")
+                        Spacer()
+                        Text("\(Int(collapseMilliseconds.rounded())) 毫秒")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    ReleaseTunedSlider(value: Binding(
+                        get: { collapseMilliseconds },
+                        set: { collapseMilliseconds = ($0 / 10).rounded() * 10 }
+                    ), in: DeveloperDebugSettings.collapseRange,
+                       defaultValue: DeveloperDebugSettings.defaultCollapseMilliseconds)
+                    .accessibilityLabel("任务栏与任务项动画时长")
+                    .accessibilityValue("\(Int(collapseMilliseconds.rounded())) 毫秒")
+                    HStack { Text("快"); Spacer(); Text("慢") }
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .disabled(!capsuleToIconAnimation)
+                Divider()
+                let scaleLimit = min(1000, max(80, collapseMilliseconds))
+                let scaleValue = min(scaleLimit, max(10, iconScaleMilliseconds))
+                VStack(spacing: 4) {
+                    HStack {
+                        Text("任务项与图标切换时的缩放时长")
+                        Spacer()
+                        Text("\(Int(scaleValue.rounded())) 毫秒")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    ReleaseTunedSlider(value: Binding(
+                        get: { scaleValue },
+                        set: { iconScaleMilliseconds = ($0 / 10).rounded() * 10 }
+                    ), in: 10.0...scaleLimit,
+                       defaultValue: min(scaleLimit, DeveloperDebugSettings.defaultIconScaleMilliseconds))
+                    .accessibilityLabel("任务项与图标切换时的缩放时长")
+                    .accessibilityValue("\(Int(scaleValue.rounded())) 毫秒")
+                    Text("收起时放大，展开时缩小。最长为上方动画总时长。").frame(maxWidth: .infinity, alignment: .leading)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .disabled(!capsuleToIconAnimation)
                 Divider()
                 TaskbarBlackBackgroundSettingsView()
                 Divider()
@@ -236,11 +347,26 @@ struct SettingsView: View {
                 }
             }
 
-            settingsSection(title: "音乐播放") {
+            settingsSection(title: "任务栏胶囊") {
+                settingsToggle(
+                    title: "显示短信验证码胶囊",
+                    description: "仅在本机识别新短信，90 秒后自动收起。需 iPhone 转发短信，并允许 TaskDock 完全磁盘访问。",
+                    isOn: $settings.smsCodeEnabled
+                )
+                if settings.smsCodeEnabled && settings.smsUnavailable {
+                    Text("暂时无法读取信息，请检查完全磁盘访问权限。").foregroundStyle(.secondary)
+                }
+                Divider()
                 settingsToggle(
                     title: "显示音乐播放胶囊",
                     description: "显示歌名、演唱者和播放控制。关闭后立即停止检测音乐播放器。",
                     isOn: $settings.musicPlaybackEnabled
+                )
+                Divider()
+                settingsToggle(
+                    title: "显示 Syncthing 同步胶囊",
+                    description: "显示 PUNK 的同步进度。关闭后停止查询进度，文件继续同步。",
+                    isOn: $settings.syncthingCapsuleEnabled
                 )
             }
 
@@ -437,7 +563,7 @@ struct SettingsView: View {
                 .padding(.vertical, 2)
             }
 
-            settingsSection(title: "位置与尺寸", description: "两种显示模式共用任务栏大小、图标放大倍率与文字字号。") {
+            settingsSection(title: "位置与尺寸", description: "两种显示模式共用任务栏大小与图标放大倍率。") {
                 HStack(alignment: .top, spacing: 28) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -492,65 +618,6 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                Divider()
-
-                if settings.layoutMode == .taskbar {
-                    HStack(alignment: .center, spacing: 28) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("任务栏两侧留白")
-                                Spacer()
-                                Text("\(Int(settings.taskbarSideInset.rounded())) pt")
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                            }
-                            ReleaseTunedSlider(
-                                value: $settings.taskbarSideInset,
-                                in: SettingsStore.taskbarSideInsetRange,
-                                defaultValue: ReleaseTunedSlider.preset("taskdock.taskbarLeadingInset", fallback: 88)
-                            )
-                            .accessibilityLabel("任务栏两侧留白")
-                            .onChange(of: settings.taskbarSideInset) { _ in onLayoutChanged() }
-                            HStack {
-                                Text("窄")
-                                Spacer()
-                                Text("宽")
-                            }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        HStack {
-                            Text("任务项文字大小")
-                            Spacer()
-                            Picker("任务项文字大小", selection: $settings.taskbarItemFontSize) {
-                                ForEach(SettingsStore.taskbarItemFontSizes, id: \.self) { size in
-                                    Text("\(Int(size)) pt").tag(size)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.menu)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .onChange(of: settings.taskbarItemFontSize) { _ in onVisualChanged() }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                } else {
-                    HStack {
-                        Text("任务项文字大小")
-                        Spacer()
-                        Picker("任务项文字大小", selection: $settings.taskbarItemFontSize) {
-                            ForEach(SettingsStore.taskbarItemFontSizes, id: \.self) { size in
-                                Text("\(Int(size)) pt").tag(size)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .onChange(of: settings.taskbarItemFontSize) { _ in onVisualChanged() }
-                    }
-                }
             }
 
             settingsSection(title: "任务栏材质", description: "macOS 26 及以上使用原生液态玻璃，旧系统使用毛玻璃。") {
@@ -585,6 +652,18 @@ struct SettingsView: View {
             }
 
             settingsSection(title: "任务项外观") {
+                HStack {
+                    Text("微信窗口标识")
+                    Spacer()
+                    Picker("微信窗口标识", selection: $settings.weChatBadgeBeforeTitle) {
+                        Text("图标右下角").tag(false)
+                        Text("标题前").tag(true)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    .onChange(of: settings.weChatBadgeBeforeTitle) { _ in onLayoutChanged() }
+                }
                 settingsToggle(
                     title: "区分选中与未选中任务项",
                     description: "增强当前焦点窗口胶囊与后台窗口胶囊的明暗对比。",

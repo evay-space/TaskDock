@@ -22,6 +22,13 @@ final class TaskbarPanelController {
 
     private let permissionService = AccessibilityPermissionService()
     private let windowService = AXWindowService()
+    private var savedMenuFrames: [String: WindowMenuPlacement] = [:] {
+        didSet {
+            if oldValue.isEmpty != savedMenuFrames.isEmpty { updateMenuDragMonitor() }
+        }
+    }
+    private var menuDragMonitor: Any?
+    private var menuDragStart: CGPoint?
     private let settings = SettingsStore()
     private let dockFavoritesSync = DockFavoritesSyncService()
     private var lastDockFavoritesPollAt = Date.distantPast
@@ -47,11 +54,15 @@ final class TaskbarPanelController {
     private let trashStatus = TrashStatusService()
     private let favoriteBadges = FavoriteBadgeStore()
     private let windowProgress = WindowProgressStore()
+    private let sms = SMSCodeStore()
+    private var smsObservation: AnyCancellable?
+    private var smsAccessObservation: AnyCancellable?
     private let musicPlayback = MusicPlaybackStore()
     private let progressScanner = WindowProgressScanner()
     private let license: LicenseService
     private let onOpenLicense: () -> Void
     private var licenseObservation: AnyCancellable?
+    private var syncthingSettingObservation: AnyCancellable?
     private var musicPlaybackSettingObservation: AnyCancellable?
     private var hasLicenseAccess: Bool { license.isUnlocked || LicenseStatus.hasValidPurchase }
     private let collapseAnimator = TaskbarCollapseAnimator()
@@ -130,10 +141,37 @@ final class TaskbarPanelController {
 
     func show() {
         settings.onFavoritesChanged = { [weak self] in self?.scheduleFavoritesPush() }
+        PunkProgress.shared.visibilityChanged = { [weak self] in
+            self?.refreshActivityLayout()
+        }
+        syncthingSettingObservation = settings.$syncthingCapsuleEnabled
+            .removeDuplicates()
+            .sink { enabled in PunkProgress.shared.setEnabled(enabled) }
+        sms.onVisibilityChange = { [weak self] in self?.refreshActivityLayout() }
+        smsAccessObservation = sms.$unavailable.removeDuplicates().sink { [weak self] denied in
+            self?.settings.smsUnavailable = denied
+        }
+        smsObservation = settings.$smsCodeEnabled.removeDuplicates().sink { [weak self] in self?.sms.setEnabled($0) }
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--preview-capsules") {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                self?.windowProgress.previewDownload = .capsulePreview(percent: 36)
+                self?.sms.preview()
+                for second in 1...90 {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard let self else { return }
+                    self.windowProgress.previewDownload = second == 90 ? nil
+                        : .capsulePreview(percent: 36 + Int64(second * 7 / 10))
+                }
+                self?.refreshActivityLayout()
+            }
+        } else if ProcessInfo.processInfo.arguments.contains("--preview-sms") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.sms.preview() }
+        }
+        #endif
         musicPlayback.onVisibilityChange = { [weak self] in
-            guard let self, self.settings.layoutMode == .minimal else { return }
-            self.reposition()
-            self.redrawPanels()
+            self?.refreshActivityLayout()
         }
         musicPlayback.setEnabled(settings.musicPlaybackEnabled)
         musicPlaybackSettingObservation = settings.$musicPlaybackEnabled
@@ -227,6 +265,13 @@ final class TaskbarPanelController {
     }
 
     func stop() {
+        syncthingSettingObservation = nil
+        PunkProgress.shared.visibilityChanged = nil
+        PunkProgress.shared.setEnabled(false)
+        smsObservation = nil
+        smsAccessObservation = nil
+        sms.onVisibilityChange = nil
+        sms.setEnabled(false)
         musicPlayback.onVisibilityChange = nil
         musicPlayback.stop()
         musicPlaybackSettingObservation?.cancel()
@@ -271,6 +316,7 @@ final class TaskbarPanelController {
         stopRegisteredHotKeys()
         settings.activeTaskbarShortcutIndices = []
         settings.activeFavoriteShortcutIndices = []
+        savedMenuFrames.removeAll()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         removeAllAppFocusObservers()
         nextFocusObserverAttemptAt.removeAll()
@@ -363,6 +409,7 @@ final class TaskbarPanelController {
             runningApplicationIDs: settings.layoutMode.isTaskbar ? runningApplicationIDs : [],
             favoriteBadges: favoriteBadges,
             windowProgress: windowProgress,
+            sms: sms,
             musicPlayback: musicPlayback,
             isAccessibilityTrusted: permissionService.isTrusted,
             minimalIdleWidth: settings.layoutMode == .minimal ? minimalTaskbarWidth() : 0,
@@ -377,11 +424,16 @@ final class TaskbarPanelController {
             onOpenFolder: { [weak self] folder in
                 self?.performTrialAction { NSWorkspace.shared.open(folder.url) }
             },
-            onShowAppWindows: { [weak self] window in self?.performTrialAction { self?.showAppWindows(for: window) } },
-            onBlockWindowType: { [weak self] window in self?.performTrialAction { self?.blockWindowType(window) } },
+            restorableWindowIDs: Set(savedMenuFrames.keys),
+            onWindowMenu: { [weak self] command in
+                self?.performTrialAction { self?.runWindowCommand(command) }
+            },
             onClose: { [weak self] window in self?.performTrialAction { self?.close(window) } },
             onCloseGroup: { [weak self] windows in self?.performTrialAction { self?.closeGroup(windows) } },
             onOpenFavorite: { [weak self] favorite in self?.performTrialAction { self?.openFavorite(favorite) } },
+            onOpenFromApplications: { [weak self] favorite in
+                self?.performTrialAction { self?.openFavorite(favorite, activateOnly: true) }
+            },
             onPerformWindowAction: { [weak self] action in self?.performTrialAction(action) },
             onQuitRecentApp: { [weak self] favorite in self?.performTrialAction { self?.quitRecentApp(favorite) } },
             showsFavorites: showsFavorites,
@@ -464,7 +516,13 @@ final class TaskbarPanelController {
         if let previousCanvasWidth, settings.layoutMode == .minimal,
            abs(previousCanvasWidth - compactWidth) >= 0.5 {
             // Keep the main thread clear of periodic AX polling during the 120Hz glass transition.
-            let settleUntil = Date().addingTimeInterval(MinimalTaskbarSizing.widthAnimationDuration + 0.06)
+            let enabled = UserDefaults.standard.object(forKey: DeveloperDebugSettings.capsuleToIconAnimationKey) as? Bool ?? true
+            let duration = enabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                ? MinimalTaskbarSizing.capsuleToIconDuration : 0
+            (panel.contentView as? TaskbarNativeContentView)?.transitionWidth(
+                from: previousCanvasWidth - transparentSideSpace, to: compactWidth - transparentSideSpace,
+                duration: duration)
+            let settleUntil = Date().addingTimeInterval(duration + 0.06)
             if settleUntil > minimalHoverMotionUntil {
                 minimalHoverMotionUntil = settleUntil
             }
@@ -476,27 +534,34 @@ final class TaskbarPanelController {
 
     private func minimalTaskbarWidth() -> CGFloat {
         let scale = settings.taskbarHeight / SettingsStore.layoutReferenceTaskbarHeight
-        let grouped = Dictionary(grouping: taskbarWindows, by: \.appKey)
-        let idleCount = settings.displayedFavoriteApps.filter { grouped[$0.id] == nil }.count
+        let grouped = Dictionary(grouping: taskbarWindows, by: \.minimalGroupKey)
+        let idleCount = settings.minimalFavorites(for: taskbarWindows).filter { grouped[$0.id] == nil }.count
+            + grouped.filter { settings.needsGroupLauncher($0.key, windows: $0.value) }.count
         let widths = grouped.flatMap { appID, group -> [CGFloat] in
-            let hasRemoteSession = group.contains(where: \.isUURemoteSession)
-            let showsAsCapsules = hasRemoteSession || group.count > 1 || group.contains {
+            let requiresCapsule = appID == WindowModel.weChatAuxiliaryKey || group.contains(where: \.isUURemoteSession)
+            let showsAsCapsules = requiresCapsule || group.count > 1 || group.contains {
+                $0.isSettingsWindow ||
                 $0.bundleIdentifier == "com.apple.finder" && !$0.isTrashWindow
             }
-            if !showsAsCapsules || (!hasRemoteSession && settings.singleIconAppIDs.contains(appID)) {
+            if !showsAsCapsules || (!requiresCapsule && settings.singleIconAppIDs.contains(appID)) {
                 return [MinimalTaskbarSizing.iconSlotWidth * scale]
             }
-            if !hasRemoteSession && settings.taskbarCollapseSameAppWindows && group.count >= 3 {
+            if !requiresCapsule && settings.taskbarCollapseSameAppWindows && group.count >= 3 {
                 return [minimalItemWidth("\(group[0].applicationName) (\(group.count))", scale: scale)]
             }
-            return group.map { minimalItemWidth(TaskbarItemSizing.displayTitle($0.title, bundleIdentifier: $0.bundleIdentifier), scale: scale) }
+            let bare = !requiresCapsule && (UserDefaults.standard.object(forKey:
+                DeveloperDebugSettings.minimalTaskCapsuleEnabledKey) as? Bool == false)
+            return group.map { window in
+                settings.taskbarWidths(for: window, scale: scale, bare: bare,
+                    hasProgress: windowProgress.values[window.nativeWindowID] != nil).preferred
+            }
         }
         let count = idleCount + widths.count + settings.favoriteFolders.count
         let insets = 2 * MinimalTaskbarSizing.edgeInset + 3 * MinimalTaskbarSizing.contentInset * scale
         let foldersWidth = CGFloat(settings.favoriteFolders.count) * MinimalTaskbarSizing.iconSlotWidth
         let itemsWidth = (CGFloat(idleCount) * MinimalTaskbarSizing.iconSlotWidth + foldersWidth) * scale + widths.reduce(0, +)
         let downloadsWidth = MinimalTaskbarSizing.downloadLaneWidth(
-            taskWidths: windowProgress.downloads.map { task in
+            taskWidths: windowProgress.visibleDownloads.map { task in
                 TaskbarItemSizing.downloadWidth(title: task.download.filename, isComplete: task.download.isComplete,
                     mode: settings.taskbarItemWidthMode, fontSize: settings.taskbarItemFontSize, scale: scale)
             }, fontSize: settings.taskbarItemFontSize, scale: scale)
@@ -504,8 +569,15 @@ final class TaskbarPanelController {
         // Separators: before folder+applications section (if any apps) + before Trash.
         let separatorCount = (hasApps ? 1 : 0) + 1
         let separatorWidth = CGFloat(separatorCount) * MinimalTaskbarSizing.separatorExtraSpacing * scale
-        let musicWidth = musicPlayback.playback == nil ? 0 : (MusicPlayback.width + MinimalTaskbarSizing.itemSpacing) * scale
-        return insets + itemsWidth + downloadsWidth + musicWidth + separatorWidth
+        let musicWidth = windowProgress.visibleMusic(musicPlayback.playback) == nil ? 0 : (MusicPlayback.width + MinimalTaskbarSizing.itemSpacing) * scale
+        let syncWidth = PunkProgress.shared.badge == nil ? 0 : (PunkProgress.width + MinimalTaskbarSizing.itemSpacing) * scale
+        let replacesIcon = grouped[SMSCodeStore.appID] != nil ||
+            settings.displayedFavoriteApps.contains { $0.id == SMSCodeStore.appID }
+        let bareSMS = UserDefaults.standard.object(forKey: DeveloperDebugSettings.minimalTaskCapsuleEnabledKey) as? Bool == false
+        let smsIconSize = bareSMS ? FavoriteMagnificationLayout.iconSize : TaskbarItemSizing.capsuleIconSize
+        let smsWidth = sms.code == nil ? 0 : (sms.width(fontSize: settings.taskbarItemFontSize, iconSize: smsIconSize) +
+            (replacesIcon ? -MinimalTaskbarSizing.iconSlotWidth : MinimalTaskbarSizing.itemSpacing)) * scale
+        return smsWidth + syncWidth + insets + itemsWidth + downloadsWidth + musicWidth + separatorWidth
             + (CGFloat(max(0, count - 1)) * MinimalTaskbarSizing.itemSpacing
                 + MinimalTaskbarSizing.utilitiesWidth) * scale
     }
@@ -629,7 +701,10 @@ final class TaskbarPanelController {
                 accessibilityRole: window.accessibilityRole, accessibilitySubrole: window.accessibilitySubrole,
                 isMinimized: minimized, isFocused: false,
                 isMain: window.isMain,
-                axWindow: window.axWindow, finderTab: window.finderTab, isTrashWindow: window.isTrashWindow
+                axWindow: window.axWindow, finderTab: window.finderTab,
+                isSettingsWindow: window.isSettingsWindow,
+                isAppHidden: NSRunningApplication(processIdentifier: window.pid)?.isHidden == true,
+                isWeChatMiniProgram: window.isWeChatMiniProgram, isTrashWindow: window.isTrashWindow
             )
         }
         let retainedPIDs = Set(retainedWindows.map(\.pid))
@@ -637,6 +712,10 @@ final class TaskbarPanelController {
             !($0.id.hasSuffix("-hidden-app") && retainedPIDs.contains($0.pid))
         }
         let updatedWindows = filteredRefreshedWindows + retainedWindows
+        if !savedMenuFrames.isEmpty {
+            let active = Set(updatedWindows.map(\.nativeWindowID))
+            savedMenuFrames = savedMenuFrames.filter { active.contains($0.key) }
+        }
         updateDelayedTaskItems(updatedWindows)
         windows = updatedWindows
         observeWindowLifecycles(windows)
@@ -808,7 +887,7 @@ final class TaskbarPanelController {
                 performTrialAction { NSWorkspace.shared.open(folder.url) }
             case .favorite(let favorite):
                 let focusedWindow = taskbarWindows.first { window in
-                    windowService.isCurrentlyFocused(window) && (
+                    window.minimalGroupKey != WindowModel.weChatAuxiliaryKey && windowService.isCurrentlyFocused(window) && (
                         favorite.bundleIdentifier.map { $0 == window.bundleIdentifier } ?? false ||
                         favorite.bundleIdentifier == nil && window.applicationName == favorite.applicationName
                     )
@@ -874,12 +953,13 @@ final class TaskbarPanelController {
     }
 
     private func updateDelayedTaskItems(_ scannedWindows: [WindowModel], now: Date = Date()) {
-        let qualifyingIDs = Set(scannedWindows.filter { window in
+        func isViewer(_ window: WindowModel) -> Bool {
             window.bundleIdentifier == "com.tencent.xinWeChat" &&
                 DelayedTaskItemPolicy.matchesWeChatViewer(title: window.rawTitle)
-        }.map(\.id))
+        }
+        let qualifyingIDs = Set(scannedWindows.filter(isViewer).map(\.id))
         delayedTaskFirstSeen = DelayedTaskItemPolicy.pendingWindows(qualifyingIDs,
-            previouslySeen: Set(windows.map(\.id)), pending: delayedTaskFirstSeen, now: now)
+            previouslySeen: Set(windows.filter(isViewer).map(\.id)), pending: delayedTaskFirstSeen, now: now)
     }
 
     private var preferredTrashWindow: WindowModel? {
@@ -936,14 +1016,120 @@ final class TaskbarPanelController {
             NSWorkspace.shared.open(settingsURL)
         }
     }
-    private func showAppWindows(for window: WindowModel) {
-        windowService.showAllWindows(for: window.pid, from: windows.filter { $0.isTrashWindow == window.isTrashWindow })
-        refresh()
+    private func runWindowCommand(_ command: WindowMenuCommand) {
+        func distinctWindows(_ models: [WindowModel]) -> [WindowModel] {
+            var seen = Set<String>()
+            return models.filter { seen.insert($0.nativeWindowID).inserted }
+        }
+        func raise(_ window: WindowModel) {
+            taskbarHiddenPIDs.remove(window.pid)
+            _ = windowService.activate(window)
+        }
+        switch command {
+        case .activate(let window):
+            raise(window)
+        case .minimize(let targets):
+            _ = windowService.minimizeAll(distinctWindows(targets))
+        case .show(let targets):
+            let unique = distinctWindows(targets)
+            for window in unique.reversed() { raise(window) }
+        case .arrange(let window, let layout):
+            arrangeWindow(window, layout: layout)
+        case .restoreFrame(let window):
+            arrangeWindow(window, layout: nil)
+        }
+        refreshAfterWindowAction()
     }
-    private func blockWindowType(_ window: WindowModel) {
-        settings.blockWindowType(for: window)
-        refresh()
+
+    private func arrangeWindow(_ window: WindowModel, layout: WindowMenuLayout?) {
+        taskbarHiddenPIDs.remove(window.pid)
+        _ = windowService.activate(window)
+        // AppKit restores minimized windows asynchronously.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (window.isMinimized || window.isAppHidden ? 0.30 : 0.03)) { [weak self] in
+            guard let self, let original = self.windowService.frame(of: window),
+                  let desktopTop = NSScreen.screens.first?.frame.maxY else { return }
+            let cocoa = CGRect(x: original.minX, y: desktopTop - original.maxY,
+                               width: original.width, height: original.height)
+            func coverage(_ screen: NSScreen) -> CGFloat {
+                let overlap = cocoa.intersection(screen.frame)
+                return overlap.isNull ? 0 : overlap.width * overlap.height
+            }
+            guard let screen = NSScreen.screens.max(by: { coverage($0) < coverage($1) }) else { return }
+            let area = self.menuWorkArea(screen, desktopTop: desktopTop)
+            let key = window.nativeWindowID
+            let saved = self.savedMenuFrames[key]?.original
+            guard let target = layout?.target(window: original, available: area) ?? saved,
+                  !area.isEmpty else { return }
+            if let applied = self.windowService.applyMenuFrame(target, to: window) {
+                self.savedMenuFrames[key] = layout.map {
+                    WindowMenuPlacement(original: saved ?? original, arranged: applied, layout: $0)
+                }
+            }
+            self.lastRenderedWindowSignature = ""
+            self.refreshAfterWindowAction()
+        }
     }
+
+    private func menuWorkArea(_ screen: NSScreen, desktopTop: CGFloat) -> CGRect {
+        var barTop: CGFloat?
+        if let panel, panel.isVisible, panel.screen == screen {
+            barTop = panel.frame.minY + 4 + settings.taskbarHeight + WindowSpaceReservationGeometry.panelClearance
+        }
+        return WindowMenuLayout.workArea(visible: screen.visibleFrame, desktopTop: desktopTop, barTop: barTop)
+    }
+
+    private func updateMenuDragMonitor() {
+        if let menuDragMonitor { NSEvent.removeMonitor(menuDragMonitor) }
+        menuDragMonitor = nil
+        menuDragStart = nil
+        guard !savedMenuFrames.isEmpty else { return }
+        // Let the owning app finish the native drag before changing the frame.
+        menuDragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            guard let self, let point = event.cgEvent?.location else { return }
+            if event.type == .leftMouseDown {
+                self.menuDragStart = self.savedMenuFrames.values.contains { $0.canStart(at: point) } ? point : nil
+            } else if let start = self.menuDragStart {
+                self.menuDragStart = nil
+                guard max(abs(point.x - start.x), abs(point.y - start.y)) >= 6 else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+                    self?.restoreMovedWindow(from: start, to: point)
+                }
+            }
+        }
+    }
+
+    private func restoreMovedWindow(from start: CGPoint, to end: CGPoint) {
+        guard !isHiddenInDock, hasLicenseAccess, NSEvent.pressedMouseButtons == 0,
+              let desktopTop = NSScreen.screens.first?.frame.maxY,
+              let screen = NSScreen.screens.first(where: {
+                  $0.frame.contains(CGPoint(x: end.x, y: desktopTop - end.y))
+              }) else { return }
+        let area = menuWorkArea(screen, desktopTop: desktopTop)
+        for (key, placement) in savedMenuFrames where placement.canStart(at: start) {
+            guard let window = windows.first(where: { $0.nativeWindowID == key }),
+                  !window.isMinimized, !window.isAppHidden,
+                  let frame = windowService.frame(of: window),
+                  let target = placement.draggedFrame(from: start, to: end, current: frame, available: area),
+                  let applied = windowService.applyMenuFrame(target, to: window) else { continue }
+            savedMenuFrames.removeValue(forKey: key)
+            // AppKit may finish a screen-edge animation after accepting the AX resize.
+            // Recheck the origin once, without overriding a new drag or resize.
+            let restoredAt = ProcessInfo.processInfo.systemUptime
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+                guard let self, self.savedMenuFrames[key] == nil, NSEvent.pressedMouseButtons == 0,
+                      CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+                          > ProcessInfo.processInfo.systemUptime - restoredAt,
+                      let settled = self.windowService.frame(of: window),
+                      settled.size == applied.size, settled.size == target.size,
+                      !WindowSpaceReservationGeometry.approximatelyEqual(settled, target) else { return }
+                _ = self.windowService.applyMenuFrame(target, to: window)
+            }
+            lastRenderedWindowSignature = ""
+            refreshAfterWindowAction()
+            return
+        }
+    }
+
     private func close(_ window: WindowModel) {
         _ = windowService.close(window)
         refresh()
@@ -953,7 +1139,7 @@ final class TaskbarPanelController {
         for window in windows { _ = windowService.close(window) }
         refresh()
     }
-    private func openFavorite(_ favorite: FavoriteApp) {
+    private func openFavorite(_ favorite: FavoriteApp, activateOnly: Bool = false) {
         if favorite.bundleIdentifier == "com.apple.finder", preferredTrashWindow?.isFocused == true {
             if let window = taskbarWindows.first(where: { $0.bundleIdentifier == "com.apple.finder" }) {
                 _ = windowService.activate(window)
@@ -969,11 +1155,41 @@ final class TaskbarPanelController {
             guard let bundlePath = favorite.bundlePath else { return false }
             return app.bundleURL?.path == bundlePath
         }
+        if settings.layoutMode == .minimal, favorite.id == WindowModel.weChatKey, let runningApp {
+            if let main = taskbarWindows.first(where: {
+                $0.minimalGroupKey == WindowModel.weChatKey && !$0.id.hasSuffix("-hidden-app")
+            }) {
+                if activateOnly { _ = windowService.activate(main) } else { select(main) }
+            } else {
+                taskbarHiddenPIDs.remove(runningApp.processIdentifier)
+                if let url = runningApp.bundleURL {
+                    NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                } else {
+                    _ = windowService.reopenApplication(runningApp)
+                }
+                refreshAfterWindowAction()
+            }
+            return
+        }
         let appWindows = taskbarWindows.filter { $0.appKey == favorite.id }
-        if let target = appWindows.first(where: \.isFocused)
+        let mainWindow = appWindows.first(where: \.isMain)
+        if mainWindow == nil, !appWindows.isEmpty, let runningApp {
+            // A running app can retain auxiliary windows (for example, a voice call)
+            // after its main window has been closed. Clicking the app icon should ask
+            // the app to reopen its main interface instead of selecting that window.
+            if windowService.reopenApplication(runningApp) {
+                if let recent = recentApp(for: runningApp) {
+                    settings.recordRecentApp(recent)
+                }
+                refreshAfterWindowAction()
+                return
+            }
+        }
+        if let target = mainWindow
+            ?? appWindows.first(where: \.isFocused)
             ?? appWindows.first(where: { !$0.isMinimized })
             ?? appWindows.first,
-           windowService.toggle(target) {
+           (activateOnly ? windowService.activate(target) : windowService.toggle(target)) {
             if let runningApp, let recent = recentApp(for: runningApp) {
                 settings.recordRecentApp(recent)
             }
@@ -1282,7 +1498,7 @@ final class TaskbarPanelController {
     private func windowRenderSignature(isTrusted: Bool) -> String {
         let windowState = windows.map {
             let remote = $0.uuRemoteMetrics.map { "\($0.latencyMS ?? -1)|\($0.packetLossPercent ?? -1)" } ?? ""
-            return "\($0.id)|\($0.appKey)|\($0.title)|\($0.isMinimized)|\($0.isFocused)|\($0.isMain)|\(remote)"
+            return "\($0.id)|\($0.appKey)|\($0.title)|\($0.isSettingsWindow)|\($0.isMinimized)|\($0.isAppHidden)|\($0.isFocused)|\($0.isMain)|\(remote)"
         }.joined(separator: "\u{1F}")
         let pendingState = delayedTaskFirstSeen.keys.sorted().joined(separator: ",")
         let recentState = recentApplications.map(\.id).joined(separator: "\u{1F}")
@@ -1445,9 +1661,14 @@ final class TaskbarPanelController {
         let oldWidth = settings.layoutMode == .minimal ? minimalTaskbarWidth() : nil
         windowProgress.updateDownloads(browserDownloads + safariDownloads)
         if let oldWidth, abs(minimalTaskbarWidth() - oldWidth) >= 0.5 {
-            reposition()
-            redrawPanels()
+            refreshActivityLayout()
         }
+    }
+
+    private func refreshActivityLayout() {
+        guard settings.layoutMode == .minimal else { return }
+        reposition()
+        redrawPanels()
     }
 
     private func quitRecentApp(_ recent: FavoriteApp) {

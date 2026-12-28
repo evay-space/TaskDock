@@ -88,11 +88,37 @@ final class TaskbarNativeContentView: NSView {
     init(hosting: NSView) {
         self.hosting = hosting
         super.init(frame: hosting.frame)
+        wantsLayer = true
         hosting.autoresizingMask = [.width, .height]
         addSubview(hosting)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    // Animate the shared parent so the native material and hosted content
+    // always use the same edges. Limit distortion on large window groups.
+    func transitionWidth(from oldWidth: CGFloat, to width: CGFloat, duration: TimeInterval) {
+        guard let layer, width > 0 else { return }
+        let key = "taskDockSharedWidth"
+        let live = layer.animation(forKey: key) == nil ? 1 : (layer.presentation()?.transform.m11 ?? 1)
+        layer.removeAnimation(forKey: key)
+        guard duration > 0, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let scale = min(1.08, max(0.92, oldWidth * live / width))
+        let pivot = layer.bounds.width * (0.5 - layer.anchorPoint.x)
+        var start = CATransform3DMakeScale(scale, 1, 1)
+        start.m41 = pivot * (1 - scale)
+        let animation = CABasicAnimation(keyPath: "transform")
+        animation.fromValue = NSValue(caTransform3D: start)
+        animation.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        animation.duration = duration * MinimalTaskbarSizing.widthPhase
+        if scale < 1 {
+            animation.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil)
+                + duration * MinimalTaskbarSizing.iconPhase
+            animation.fillMode = .backwards
+        }
+        animation.timingFunction = CAMediaTimingFunction(name: .linear)
+        layer.add(animation, forKey: key)
+    }
 
     func attachGlass(_ glass: NSView) {
         guard glass.superview !== self else { return }
@@ -127,7 +153,6 @@ final class TaskbarGlassAnchorView: NSView {
     private var appliedCornerRadius: CGFloat?
     private var leadingInset: CGFloat = 0
     private var trailingInset: CGFloat = 0
-    private var animatesWidthChanges = false
     private let glassMask = CALayer()
     private let blurMask = CALayer()
     private let tintLayer = CALayer()
@@ -135,19 +160,6 @@ final class TaskbarGlassAnchorView: NSView {
     private var maskedBounds: CGRect?
     private var maskedCornerRadius: CGFloat?
 
-    // Screen-X anchored pill bounds for smooth 120Hz width transitions across panel resizes.
-    private var currentScreenMinX: CGFloat?
-    private var currentScreenMaxX: CGFloat?
-    private var animStartScreenMinX: CGFloat = 0
-    private var animStartScreenMaxX: CGFloat = 0
-    private var animTargetScreenMinX: CGFloat = 0
-    private var animTargetScreenMaxX: CGFloat = 0
-    private var animStartTime: CFTimeInterval?
-    private var widthDisplayLink: AnyObject?
-    private var widthTimer: Timer?
-    private weak var lastWindow: NSWindow?
-    private var lastAnchorHeight: CGFloat = 0
-    private var lastAnchorY: CGFloat = 0
     private var windowResizeObserver: NSObjectProtocol?
     private var windowMoveObserver: NSObjectProtocol?
 
@@ -199,7 +211,6 @@ final class TaskbarGlassAnchorView: NSView {
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { nil }
     deinit {
-        stopWidthAnimation()
         removeWindowObservers()
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -231,48 +242,14 @@ final class TaskbarGlassAnchorView: NSView {
     }
 
     func synchronizeAfterWindowGeometryChange() {
-        guard let window, let root = window.contentView as? TaskbarNativeContentView else { return }
-        guard animatesWidthChanges else {
-            synchronizeGlass(fromLiveWave: false)
-            return
-        }
-        let anchorFrame = convert(bounds, to: root)
-        let hidden = isHiddenOrHasHiddenAncestor || bounds.isEmpty
-        lastAnchorY = anchorFrame.minY
-        lastAnchorHeight = anchorFrame.height
-
-        if let backdropBlur, backdropBlur.isHidden != hidden { backdropBlur.isHidden = hidden }
-        if glass.isHidden != hidden { glass.isHidden = hidden }
-        if tintView.isHidden != hidden { tintView.isHidden = hidden }
-
-        guard !hidden else { return }
-
-        if animStartTime != nil {
-            tickWidthAnimation(now: CACurrentMediaTime())
-        } else {
-            let windowMinX = window.frame.minX
-            let targetScreenMinX = windowMinX + anchorFrame.minX + leadingInset
-            let targetScreenMaxX = windowMinX + anchorFrame.maxX - trailingInset
-            currentScreenMinX = targetScreenMinX
-            currentScreenMaxX = targetScreenMaxX
-            applyScreenBounds(
-                minX: targetScreenMinX,
-                maxX: targetScreenMaxX,
-                windowMinX: windowMinX,
-                rootWidth: root.bounds.width
-            )
-        }
+        guard window?.contentView is TaskbarNativeContentView else { return }
+        synchronizeGlass()
     }
 
     func configure(cornerRadius: CGFloat, opacity: Double, tintOpacity: Double = 0,
-                   leadingInset: CGFloat = 0, trailingInset: CGFloat = 0,
-                   animatesWidthChanges: Bool = false) {
+                   leadingInset: CGFloat = 0, trailingInset: CGFloat = 0) {
         self.leadingInset = leadingInset
         self.trailingInset = trailingInset
-        self.animatesWidthChanges = animatesWidthChanges
-        if !animatesWidthChanges {
-            stopWidthAnimation()
-        }
         if self.tintOpacity != tintOpacity {
             self.tintOpacity = tintOpacity
             CATransaction.begin()
@@ -292,7 +269,7 @@ final class TaskbarGlassAnchorView: NSView {
         }
         let alpha = CGFloat(min(1, max(0, opacity)))
         if glass.alphaValue != alpha { glass.alphaValue = alpha }
-        synchronizeGlass(fromLiveWave: false)
+        synchronizeGlass()
     }
 
     func updateLiveInsets(leading: CGFloat, trailing: CGFloat) {
@@ -300,8 +277,8 @@ final class TaskbarGlassAnchorView: NSView {
         leadingInset = leading
         trailingInset = trailing
         if window?.contentView is TaskbarNativeContentView {
-            if insetsChanged || animStartTime != nil {
-                synchronizeGlass(fromLiveWave: true)
+            if insetsChanged {
+                synchronizeGlass()
             }
         } else if insetsChanged {
             let visible = CGRect(x: leadingInset, y: 0,
@@ -316,25 +293,22 @@ final class TaskbarGlassAnchorView: NSView {
         if let root = window?.contentView as? TaskbarNativeContentView {
             root.glassAnchor = self
         }
-        synchronizeGlass(fromLiveWave: false)
+        synchronizeGlass()
     }
 
     override func layout() {
         super.layout()
-        synchronizeGlass(fromLiveWave: false)
+        synchronizeGlass()
     }
 
     func detachGlass() {
-        stopWidthAnimation()
         removeWindowObservers()
-        currentScreenMinX = nil
-        currentScreenMaxX = nil
         glass.removeFromSuperview()
         backdropBlur?.removeFromSuperview()
         tintView.removeFromSuperview()
     }
 
-    private func synchronizeGlass(fromLiveWave: Bool) {
+    private func synchronizeGlass() {
         guard let window, let root = window.contentView as? TaskbarNativeContentView else {
             detachGlass()
             return
@@ -352,163 +326,8 @@ final class TaskbarGlassAnchorView: NSView {
         root.attachGlass(tintView)
         if tintView.isHidden != hidden { tintView.isHidden = hidden }
 
-        if !animatesWidthChanges || hidden {
-            stopWidthAnimation()
-            currentScreenMinX = nil
-            currentScreenMaxX = nil
-            let visible = CGRect(
-                x: anchorFrame.minX + leadingInset,
-                y: anchorFrame.minY,
-                width: max(0, anchorFrame.width - leadingInset - trailingInset),
-                height: anchorFrame.height
-            )
-            applyPillFrame(visible)
-            return
-        }
-
-        let targetLocalMinX = anchorFrame.minX + leadingInset
-        let targetLocalMaxX = anchorFrame.maxX - trailingInset
-        let windowMinX = window.frame.minX
-        let targetScreenMinX = windowMinX + targetLocalMinX
-        let targetScreenMaxX = windowMinX + targetLocalMaxX
-
-        let geometryReset = lastWindow !== window
-            || abs(lastAnchorHeight - anchorFrame.height) >= 0.5
-            || abs(lastAnchorY - anchorFrame.minY) >= 0.5
-        lastWindow = window
-        lastAnchorHeight = anchorFrame.height
-        lastAnchorY = anchorFrame.minY
-
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if geometryReset || reduceMotion || currentScreenMinX == nil || currentScreenMaxX == nil {
-            stopWidthAnimation()
-            currentScreenMinX = targetScreenMinX
-            currentScreenMaxX = targetScreenMaxX
-            applyScreenBounds(minX: targetScreenMinX, maxX: targetScreenMaxX,
-                windowMinX: windowMinX, rootWidth: root.bounds.width)
-            return
-        }
-
-        if fromLiveWave {
-            if animStartTime != nil {
-                animTargetScreenMinX = targetScreenMinX
-                animTargetScreenMaxX = targetScreenMaxX
-                tickWidthAnimation(now: CACurrentMediaTime())
-            } else {
-                currentScreenMinX = targetScreenMinX
-                currentScreenMaxX = targetScreenMaxX
-                applyScreenBounds(minX: targetScreenMinX, maxX: targetScreenMaxX,
-                    windowMinX: windowMinX, rootWidth: root.bounds.width)
-            }
-            return
-        }
-
-        // Layout/configure update: animate smoothly if screen-space pill bounds changed.
-        let referenceMinX = animStartTime != nil ? animTargetScreenMinX : (currentScreenMinX ?? targetScreenMinX)
-        let referenceMaxX = animStartTime != nil ? animTargetScreenMaxX : (currentScreenMaxX ?? targetScreenMaxX)
-        let changed = abs(targetScreenMinX - referenceMinX) >= 0.5 || abs(targetScreenMaxX - referenceMaxX) >= 0.5
-        if changed {
-            let now = CACurrentMediaTime()
-            if animStartTime != nil {
-                // Capture current live interpolated edge before retargeting.
-                let live = interpolatedScreenRange(at: now)
-                currentScreenMinX = live.minX
-                currentScreenMaxX = live.maxX
-            }
-            animStartScreenMinX = currentScreenMinX ?? targetScreenMinX
-            animStartScreenMaxX = currentScreenMaxX ?? targetScreenMaxX
-            animTargetScreenMinX = targetScreenMinX
-            animTargetScreenMaxX = targetScreenMaxX
-            animStartTime = now
-            startWidthAnimation()
-            tickWidthAnimation(now: now)
-        } else if animStartTime != nil {
-            tickWidthAnimation(now: CACurrentMediaTime())
-        } else {
-            currentScreenMinX = targetScreenMinX
-            currentScreenMaxX = targetScreenMaxX
-            applyScreenBounds(
-                minX: targetScreenMinX,
-                maxX: targetScreenMaxX,
-                windowMinX: windowMinX,
-                rootWidth: root.bounds.width
-            )
-        }
-    }
-
-    private func interpolatedScreenRange(at now: CFTimeInterval) -> (minX: CGFloat, maxX: CGFloat, finished: Bool) {
-        guard let start = animStartTime else {
-            return (animTargetScreenMinX, animTargetScreenMaxX, true)
-        }
-        let duration = max(0.01, MinimalTaskbarSizing.widthAnimationDuration)
-        let raw = min(1, max(0, CGFloat((now - start) / duration)))
-        // Crisp ease-out quartic: reaches ~80% in the first 35ms so the glass pill
-        // hugs disappearing task capsules immediately with zero trailing lag.
-        let eased = 1 - pow(1 - raw, 4)
-        let minX = animStartScreenMinX + (animTargetScreenMinX - animStartScreenMinX) * eased
-        let maxX = animStartScreenMaxX + (animTargetScreenMaxX - animStartScreenMaxX) * eased
-        return (minX, maxX, raw >= 1)
-    }
-
-    private func startWidthAnimation() {
-        guard widthDisplayLink == nil && widthTimer == nil else { return }
-        if #available(macOS 14, *) {
-            let link = displayLink(target: self, selector: #selector(widthDisplayTick))
-            link.add(to: .main, forMode: .common)
-            widthDisplayLink = link
-        } else {
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-                self?.tickWidthAnimation(now: CACurrentMediaTime())
-            }
-            widthTimer = timer
-            RunLoop.main.add(timer, forMode: .common)
-        }
-    }
-
-    private func stopWidthAnimation() {
-        if #available(macOS 14, *) {
-            (widthDisplayLink as? CADisplayLink)?.invalidate()
-        }
-        widthDisplayLink = nil
-        widthTimer?.invalidate()
-        widthTimer = nil
-        animStartTime = nil
-    }
-
-    @available(macOS 14, *)
-    @objc private func widthDisplayTick() {
-        tickWidthAnimation(now: CACurrentMediaTime())
-    }
-
-    private func tickWidthAnimation(now: CFTimeInterval) {
-        guard let window, let root = window.contentView as? TaskbarNativeContentView else {
-            stopWidthAnimation()
-            return
-        }
-        let result = interpolatedScreenRange(at: now)
-        currentScreenMinX = result.minX
-        currentScreenMaxX = result.maxX
-        applyScreenBounds(
-            minX: result.minX,
-            maxX: result.maxX,
-            windowMinX: window.frame.minX,
-            rootWidth: root.bounds.width
-        )
-        if result.finished {
-            stopWidthAnimation()
-        }
-    }
-
-    private func applyScreenBounds(minX: CGFloat, maxX: CGFloat, windowMinX: CGFloat, rootWidth: CGFloat) {
-        let localMinX = max(0, min(rootWidth, minX - windowMinX))
-        let localMaxX = max(localMinX, min(rootWidth, maxX - windowMinX))
-        let visible = CGRect(
-            x: localMinX,
-            y: lastAnchorY,
-            width: max(0, localMaxX - localMinX),
-            height: lastAnchorHeight
-        )
-        applyPillFrame(visible)
+        applyPillFrame(CGRect(x: anchorFrame.minX + leadingInset, y: anchorFrame.minY,
+            width: max(0, anchorFrame.width - leadingInset - trailingInset), height: anchorFrame.height))
     }
 
     /// Size NSGlassEffectView directly to the visible pill rect so macOS Liquid Glass
