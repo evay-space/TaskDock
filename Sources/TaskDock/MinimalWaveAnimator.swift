@@ -10,8 +10,8 @@ enum DockIconIndicatorState: Equatable {
     static func resolve(_ windows: [WindowModel], running: Bool = true,
                         focused: (WindowModel) -> Bool) -> Self {
         var state: Self = running || !windows.isEmpty ? .runningNoWindow : .none
-        for window in windows where !window.isMinimized && !window.isAppHidden && !window.id.hasSuffix("-hidden-app") {
-            if focused(window) { return .focused }
+        for window in windows where !window.id.hasSuffix("-hidden-app") {
+            if !window.isMinimized && !window.isAppHidden && focused(window) { return .focused }
             state = .hasWindow
         }
         return state
